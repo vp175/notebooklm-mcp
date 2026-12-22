@@ -130,7 +130,7 @@ At most 4 seconds are spent typing a question; the rest is inserted at once. Low
 
 ## Citations are empty for `source_format=footnotes`
 
-The DOM citation panel is read after the answer settles. If it is empty:
+The passages are read from the pop-up beside each citation number after the answer settles. At most 30 seconds are spent on this; citations beyond that list only the source name. If all of them are empty:
 
 - The notebook may not have grounded sources for that question.
 - The UI may have shifted — check the active selectors in `src/notebooklm/selectors.ts`.

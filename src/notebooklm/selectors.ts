@@ -137,6 +137,8 @@ export const Selectors = {
     answerContainer: ".to-user-container",
     answerText: ".to-user-container .message-text-content",
     latestAnswerText: ".to-user-container:last-child .message-text-content",
+    /** Collapsible "Thoughts" block inside the answer text (confirmed live 2026-12-22). */
+    thinking: "thinking-chain-view",
     /**
      * Chat textarea. The class is shared across locales; aria-labels are a
      * fallback for older builds where the class was different.
@@ -206,6 +208,13 @@ export const Selectors = {
       "button[data-citation]",
     ],
     label: "span[aria-label]",
+    /**
+     * Pop-up beside a clicked marker (confirmed live 2026-12-22). It shows the
+     * cited passage at once; the source viewer that opens along with it can
+     * take over ten seconds for a large PDF.
+     */
+    popupTitle: ".citation-tooltip-title",
+    popupText: ".citation-tooltip-text",
     highlight: ".highlighted",
     paragraph: ".paragraph",
     paragraphHighlight: ".paragraph .highlighted",

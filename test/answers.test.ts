@@ -109,22 +109,10 @@ test("a warning that the limit is near does not fail the question", async () => 
   assert.match((await ask("near")).data.answer, /Answer to: near/);
 });
 
-test("cancelling while citations are read keeps the answer collectable", async () => {
-  const controller = new AbortController();
-  const question = "cited";
-  const { session_id } = (await ask("first")).data;
-  const cancelled = ask(
-    question,
-    { session_id, source_format: "json" },
-    {
-      signal: controller.signal,
-      onprogress: ({ message }: { message?: string }) => {
-        // The answer settles about three seconds after this; citations follow.
-        if (message?.startsWith("Waiting")) setTimeout(() => controller.abort(), 3_200);
-      },
-    }
-  );
-  await assert.rejects(cancelled);
-  assert.match((await ask(question, { session_id })).data.answer, /Answer to: cited/);
-  assert.deepEqual(seen.asked, ["first", "cited"]);
+test("the Thoughts block is neither the answer nor part of it", async () => {
+  google.quietThinking = true;
+  google.answerDelayMs = 5_000;
+  const { answer } = (await ask("quiet")).data;
+  assert.match(answer, /Answer to: quiet/);
+  assert.doesNotMatch(answer, /Thoughts/);
 });

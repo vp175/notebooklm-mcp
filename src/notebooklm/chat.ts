@@ -352,7 +352,20 @@ export async function readBaseline(page: Page): Promise<ChatBaseline> {
 async function readAnswerTexts(page: Page, strict = false): Promise<string[]> {
   try {
     const texts = await withPageTimeout(
-      page.locator(Selectors.chat.answerText).allInnerTexts(),
+      page.locator(Selectors.chat.answerText).evaluateAll(
+        (elements, thinking) =>
+          elements.map((element) => {
+            let text = (element as HTMLElement).innerText;
+            // The model's "Thoughts" are not part of its answer.
+            for (const block of Array.from(element.querySelectorAll(thinking))) {
+              const own = (block as HTMLElement).innerText.trim();
+              const at = own ? text.indexOf(own) : -1;
+              if (at >= 0) text = text.slice(0, at) + text.slice(at + own.length);
+            }
+            return text;
+          }),
+        Selectors.chat.thinking
+      ),
       STALL_LIMIT_MS
     );
     return texts.map((t) => sanitizeAnswer(t));

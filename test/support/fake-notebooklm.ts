@@ -69,6 +69,12 @@ export const google = {
   historyDelayMs: 700,
   /** A notice that is on the page from the start. */
   notice: null as string | null,
+  /** While thinking, the page shows nothing but the "Thoughts" heading. */
+  quietThinking: false,
+  /** Sources cited at the end of the answer; the pop-up shows `passage`. */
+  citations: [] as Array<{ source: string; passage: string }>,
+  /** Whether a clicked marker opens a pop-up, or only the source viewer. */
+  popups: true,
   /** Clicking a Studio tile opens its dialog. */
   studioWorks: true,
   notebooks: [] as Array<{ url: string; title: string }>,
@@ -95,7 +101,7 @@ export function resetFake(): void {
 
 function notebookPage(): string {
   return `<!doctype html><title>Notebook</title><body>
-<div id="chat"></div><div id="toasts">${google.notice ? `<div role="alert">${google.notice}</div>` : ""}</div>
+<div id="chat"></div><div id="viewer"></div><div id="toasts">${google.notice ? `<div role="alert">${google.notice}</div>` : ""}</div>
 <textarea class="query-box-input" ${google.maxLength ? `maxlength="${google.maxLength}"` : ""}></textarea>
 <button class="submit-button" aria-label="Submit">Send</button>
 <div class="studio-panel">
@@ -114,11 +120,43 @@ const echo = (text) => {
 const message = (text) => {
   const el = document.createElement("div");
   el.className = "to-user-container";
-  el.innerHTML = '<div class="message-text-content"></div>';
-  el.firstChild.textContent = text;
+  el.innerHTML =
+    '<div class="message-text-content"><thinking-chain-view><button><div>Thoughts</div>' +
+    "<div>expand_more</div></button></thinking-chain-view><div></div></div>";
+  const body = el.firstChild.lastChild;
+  body.textContent = text;
   chat.append(el);
-  return el.firstChild;
+  return body;
 };
+const cite = (body) => {
+  g.citations.forEach(({ source, passage }, i) => {
+    const marker = document.createElement("button");
+    marker.className = "citation-marker";
+    marker.innerHTML = "<span>" + (i + 1) + "</span>";
+    marker.firstChild.setAttribute("aria-label", i + 1 + ": " + source);
+    marker.style.display = "block";
+    marker.onclick = () => {
+      const popup = document.createElement("div");
+      popup.className = "popup";
+      popup.innerHTML = '<div class="citation-tooltip-title"></div><div class="citation-tooltip-text"></div>';
+      popup.firstChild.textContent = source;
+      if (g.popups) document.body.append(popup);
+      setTimeout(() => (popup.lastChild.textContent = passage), 200);
+      // The viewer is slow and freezes the page while it renders.
+      setTimeout(() => {
+        const end = Date.now() + 1500;
+        while (Date.now() < end);
+        document.querySelector("#viewer").innerHTML = '<div class="paragraph"><span class="highlighted"></span></div>';
+        document.querySelector(".highlighted").textContent = "Viewer: " + passage;
+      }, 1000);
+    };
+    body.append(marker);
+  });
+};
+addEventListener("keydown", (e) => {
+  // Closing takes a moment, as it does on the real page.
+  if (e.key === "Escape") document.querySelectorAll(".popup").forEach((p) => setTimeout(() => p.remove(), 300));
+});
 setTimeout(() => {
   const later = [...chat.childNodes];
   g.history.forEach((text) => {
@@ -138,11 +176,14 @@ async function send() {
     document.querySelector("[role=alert]").textContent = toast;
     return;
   }
-  const el = message("Thinking...");
+  const el = message(g.quietThinking ? "" : "Thinking...");
   if (g.freezeMs) setTimeout(() => { const end = Date.now() + g.freezeMs; while (Date.now() < end); }, 100);
   setTimeout(() => {
     if (reply) return void (el.textContent = reply);
-    if (!pauseMs) return void (el.textContent = "Answer to: " + q + ".");
+    if (!pauseMs) {
+      el.textContent = "Answer to: " + q + ".";
+      return cite(el);
+    }
     el.textContent = "Here are the rates:";
     setTimeout(() => (el.textContent += " 18% for " + q + "."), pauseMs);
   }, answerDelayMs);

@@ -60,6 +60,10 @@ selectors are unchanged.
 - A sign-in replaced the Chrome profile while another program had it open
   (detected on macOS and Linux; Windows itself refuses the replacement).
 - A Studio generation whose dialog never opened was reported as started.
+- NotebookLM's "Thoughts" block was read as part of the answer.
+- Citations listed only the file name when the source was a large document. The
+  passage now comes from the pop-up beside the citation number.
+- `source_format: "inline"` did not insert anything.
 
 ### Added
 
