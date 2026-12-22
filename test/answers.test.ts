@@ -85,3 +85,46 @@ test("a question longer than the chat box is refused, not cut off", async () => 
   assert.match(reply.error ?? "", /only 20 of 46/);
   assert.deepEqual(seen.asked, []);
 });
+
+test("history that loads after the question was sent is not taken for the answer", async () => {
+  google.history = ["An old and rather long answer about stamp duty, not about this."];
+  google.historyDelayMs = 3_500;
+  google.answerDelayMs = 4_000;
+  assert.match((await ask("new")).data.answer, /Answer to: new\./);
+});
+
+test("an answer that opens with a loading word is accepted", async () => {
+  google.reply = "Loading charges are taxable at 18%.";
+  assert.match((await ask("freight")).data.answer, /Loading charges/);
+});
+
+test("an answer about rate limits is not the user's own limit", async () => {
+  google.reply = "Rate limit exceeded is returned with HTTP status 429.";
+  assert.match((await ask("api")).data.answer, /status 429/);
+});
+
+test("a warning that the limit is near does not fail the question", async () => {
+  google.notice = "You are close to your daily chat limit.";
+  google.answerDelayMs = 5_000;
+  assert.match((await ask("near")).data.answer, /Answer to: near/);
+});
+
+test("cancelling while citations are read keeps the answer collectable", async () => {
+  const controller = new AbortController();
+  const question = "cited";
+  const { session_id } = (await ask("first")).data;
+  const cancelled = ask(
+    question,
+    { session_id, source_format: "json" },
+    {
+      signal: controller.signal,
+      onprogress: ({ message }: { message?: string }) => {
+        // The answer settles about three seconds after this; citations follow.
+        if (message?.startsWith("Waiting")) setTimeout(() => controller.abort(), 3_200);
+      },
+    }
+  );
+  await assert.rejects(cancelled);
+  assert.match((await ask(question, { session_id })).data.answer, /Answer to: cited/);
+  assert.deepEqual(seen.asked, ["first", "cited"]);
+});

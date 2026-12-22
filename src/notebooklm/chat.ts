@@ -15,6 +15,7 @@
  * - issue #28    — sanitisation strips UI-control labels before delivery
  */
 
+import { log } from "../utils/logger.js";
 import type { Page } from "patchright";
 import { Selectors } from "./selectors.js";
 import { isRecoverable, withPageTimeout } from "../browser/watchdog.js";
@@ -205,9 +206,14 @@ function isPlaceholder(text: string): boolean {
   if (!bannerShaped) return false;
 
   // (b) snippet at the start (leading glyphs/quotes — "⏳ Thinking…" — first
-  // stripped) or as the entire text.
+  // stripped) or as the entire text. A longer text that ends like a sentence
+  // is an answer that happens to open with such a word ("Loading charges are
+  // taxable at 18%."); banners end in nothing or an ellipsis.
   const lower = trimmed.toLowerCase().replace(/^[^\p{L}\p{N}]+/u, "");
-  return PLACEHOLDER_SNIPPETS.some((s) => lower === s || lower.startsWith(s));
+  const bare = lower.replace(/[\s.…!。]+$/u, "");
+  if (PLACEHOLDER_SNIPPETS.includes(bare)) return true;
+  if (/[^.][.!?]$|[。！？]$/u.test(lower.replace(/[\s\d,]+$/u, ""))) return false;
+  return PLACEHOLDER_SNIPPETS.some((s) => lower.startsWith(s));
 }
 
 /**
@@ -256,8 +262,17 @@ function isErrorMessage(text: string): boolean {
   return bannerMatches(text, ERROR_SNIPPETS);
 }
 
+/**
+ * A quota banner in the chat. It must address the user or consist of little
+ * more than the phrase itself: "Rate limit exceeded is returned with HTTP
+ * status 429." is an answer about an API.
+ */
 function isRateLimitText(text: string): boolean {
-  return bannerMatches(text, RATE_LIMIT_MESSAGES);
+  if (!bannerMatches(text, RATE_LIMIT_MESSAGES)) return false;
+  const [sentence] = bannerBody(text).split(/[.!?\n。！？]/);
+  return RATE_LIMIT_MESSAGES.some(
+    (s) => sentence.startsWith(s) && sentence.length <= s.length + 25
+  );
 }
 
 /**
@@ -280,6 +295,8 @@ export interface ChatBaseline {
   answerCount: number;
   /** Their texts, never to be mistaken for the new answer. */
   answers: string[];
+  /** A limit notice that was already showing; it may be left over from earlier. */
+  notice: string | null;
 }
 
 export interface AskOptions {
@@ -310,8 +327,14 @@ function answerKey(text: string): string {
  * like the live candidates they are compared with.
  */
 export async function readBaseline(page: Page): Promise<ChatBaseline> {
-  const texts = await readAnswerTexts(page);
-  return { answerCount: texts.length, answers: texts.filter(Boolean) };
+  // A failed read must not pass for an empty chat: every earlier answer would
+  // then look new.
+  const texts = await readAnswerTexts(page, true);
+  return {
+    answerCount: texts.length,
+    answers: texts.filter(Boolean),
+    notice: await findQuotaNotice(page),
+  };
 }
 
 /**
@@ -322,22 +345,66 @@ export async function readBaseline(page: Page): Promise<ChatBaseline> {
  * from two separate reads the wait could see "a new container exists" while
  * still reading the PREVIOUS turn's text, and return that as the answer.
  *
- * Momentary extraction failures read as "nothing there"; a dead page throws.
+ * Momentary extraction failures read as "nothing there" unless `strict`; a
+ * dead page throws. A page that merely stalls is given a full minute: giving
+ * up on it means losing the answer.
  */
-async function readAnswerTexts(page: Page): Promise<string[]> {
+async function readAnswerTexts(page: Page, strict = false): Promise<string[]> {
   try {
-    const texts = await withPageTimeout(page.locator(Selectors.chat.answerText).allInnerTexts());
+    const texts = await withPageTimeout(
+      page.locator(Selectors.chat.answerText).allInnerTexts(),
+      STALL_LIMIT_MS
+    );
     return texts.map((t) => sanitizeAnswer(t));
   } catch (error) {
-    if (isRecoverable(error)) throw error;
+    if (strict || isRecoverable(error)) throw error;
     return [];
   }
+}
+
+/**
+ * How many answer containers come before the latest appearance of `question`
+ * in the conversation, or null when the page does not show it.
+ *
+ * NotebookLM repeats the question above its answer. Whatever precedes it is
+ * history, even if it was loaded after the question was sent.
+ */
+async function countAnswersBefore(page: Page, question: string): Promise<number | null> {
+  return withPageTimeout(
+    page.evaluate(
+      ({ container, wanted }) => {
+        // No named helper functions in here: some bundlers wrap those in a
+        // call that does not exist inside the page.
+        const answers = Array.from(document.querySelectorAll(container));
+        let echo: Element | null = null;
+        for (const el of Array.from(document.body.querySelectorAll("*"))) {
+          // Length first: it rules out nearly everything cheaply.
+          if ((el.textContent?.length ?? 0) < wanted.length) continue;
+          if (el.matches("script, style, textarea") || el.closest(container)) continue;
+          if ((el.textContent ?? "").replace(/\s+/g, " ").trim() === wanted) echo = el;
+        }
+        const found = echo;
+        if (!found) return null;
+        return answers.filter(
+          (a) => a.compareDocumentPosition(found) & Node.DOCUMENT_POSITION_FOLLOWING
+        ).length;
+      },
+      { container: Selectors.chat.answerContainer, wanted: answerKey(question) }
+    ),
+    STALL_LIMIT_MS
+  ).catch((error) => {
+    if (isRecoverable(error)) throw error;
+    log.warning(`  ⚠️  Could not check which question the answer belongs to: ${error}`);
+    return null;
+  });
 }
 
 /** How many answer containers are on the page right now. */
 export async function countAnswerContainers(page: Page): Promise<number> {
   return page.locator(Selectors.chat.answerContainer).count();
 }
+
+const STALL_LIMIT_MS = 60_000;
 
 /** Where NotebookLM shows notices outside the conversation. */
 const NOTICE_SELECTORS = [
@@ -351,8 +418,8 @@ const NOTICE_SELECTORS = [
 ].join(", ");
 
 const QUOTA_NOTICE_PATTERNS: readonly RegExp[] = [
-  /\b(rate|daily|usage|query|request|chat|quota)\b.{0,30}\blimit\b/i,
-  /\blimit (reached|exceeded)\b/i,
+  /\b(reached|exceeded|hit|used up)\b.{0,40}\b(limit|quota)\b/i,
+  /\b(limit|quota) (has been |was |is )?(reached|exceeded)\b/i,
   /\bquota\b.{0,20}\b(reached|exceeded|exhausted)\b/i,
   /too many requests/i,
 ];
@@ -373,7 +440,8 @@ export async function findQuotaNotice(page: Page): Promise<string | null> {
         return visible.map((el) => el.innerText);
       },
       { notices: NOTICE_SELECTORS, input: Selectors.chat.queryInput[0] }
-    )
+    ),
+    STALL_LIMIT_MS
   ).catch((error) => {
     if (isRecoverable(error)) throw error;
     return [] as string[];
@@ -421,6 +489,8 @@ function looksFinished(text: string): boolean {
 
 const UNFINISHED_PATIENCE = 3;
 const NOTICE_CHECK_MS = 3_000;
+/** How long a notice that was there before the question is given the benefit of the doubt. */
+const OLD_NOTICE_GRACE_MS = 20_000;
 
 /**
  * Wait for this turn's answer to appear and stop changing.
@@ -430,7 +500,8 @@ const NOTICE_CHECK_MS = 3_000;
  * answer, a sign-out, an aborted `signal`, or a dead page.
  */
 export async function waitForStableAnswer(page: Page, options: AskOptions): Promise<string | null> {
-  const { baseline, timeoutMs, pollIntervalMs = 750, stablePolls = 3, signal } = options;
+  const { timeoutMs, pollIntervalMs = 750, stablePolls = 3, signal } = options;
+  let { baseline } = options;
   const echo = answerKey(options.question).toLowerCase();
   const known = new Set(baseline.answers.map(answerKey));
 
@@ -465,14 +536,23 @@ export async function waitForStableAnswer(page: Page, options: AskOptions): Prom
       streak = candidate === lastSeen ? streak + 1 : 1;
       lastSeen = candidate;
       const needed = looksFinished(candidate) ? stablePolls : stablePolls * UNFINISHED_PATIENCE;
-      if (streak >= needed) return candidate;
+      if (streak >= needed) {
+        const earlier = await countAnswersBefore(page, options.question);
+        if (earlier === null || earlier <= baseline.answerCount) return candidate;
+        // The chat history arrived late, and this came from it.
+        baseline = { ...baseline, answerCount: earlier };
+        lastSeen = null;
+        streak = 0;
+      }
     } else {
       lastSeen = null;
       streak = 0;
       if (Date.now() >= nextNoticeCheck) {
         nextNoticeCheck = Date.now() + NOTICE_CHECK_MS;
         const notice = await findQuotaNotice(page);
-        if (notice) throw new RateLimitError(`NotebookLM reported a usage limit: ${notice}`);
+        const isOld = notice !== null && notice === baseline.notice;
+        if (notice && (!isOld || Date.now() - startedAt >= OLD_NOTICE_GRACE_MS))
+          throw new RateLimitError(`NotebookLM reported a usage limit: ${notice}`);
       }
     }
 

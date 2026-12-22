@@ -101,7 +101,8 @@ export interface ExtractCitationsResult {
 export async function extractCitations(
   page: Page,
   answerText: string,
-  format: SourceFormat = "none"
+  format: SourceFormat = "none",
+  signal?: AbortSignal
 ): Promise<ExtractCitationsResult> {
   if (format === "none") {
     return { citations: [], formattedAnswer: answerText };
@@ -132,6 +133,7 @@ export async function extractCitations(
 
   const citations: Citation[] = [];
   for (const stub of rawCitations) {
+    signal?.throwIfAborted();
     // Batch ceiling: with dozens of markers, per-citation caps alone could
     // add minutes to a question. Past the budget we keep the citation but
     // skip its excerpt (sourceName still goes through).

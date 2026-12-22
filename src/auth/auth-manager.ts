@@ -13,7 +13,12 @@
 import type { BrowserContext, Page } from "patchright";
 import fs from "fs/promises";
 import path from "path";
-import { isProfileInUse, launchProfile } from "../browser/launch.js";
+import {
+  isProcessAlive,
+  isProfileInUse,
+  isProfileLocked,
+  launchProfile,
+} from "../browser/launch.js";
 import { CONFIG, NOTEBOOKLM_AUTH_URL, isGoogleLoginUrl, isNotebookAppUrl } from "../config.js";
 import { AuthRequiredError, ToolError, errorMessage } from "../errors.js";
 import type { ProgressCallback } from "../types.js";
@@ -57,6 +62,8 @@ export interface StagedLogin {
 export class AuthManager {
   private readonly stateFile = path.join(CONFIG.browserStateDir, "state.json");
   private lastStateRefresh = 0;
+  /** Which content of the state file this process's browser is based on. */
+  private knownState: string | null = null;
   /** Google refused the saved login since it last worked. */
   private rejected = false;
 
@@ -104,6 +111,7 @@ export class AuthManager {
    * the backup (Google rotates them), so they are never overwritten.
    */
   async restoreCookies(context: BrowserContext): Promise<number> {
+    this.knownState = await this.stateVersion();
     const saved = (await this.readState())?.cookies.filter(isUnexpired) ?? [];
     if (saved.length === 0) return 0;
     try {
@@ -125,6 +133,12 @@ export class AuthManager {
     this.rejected = false;
     if (!force && Date.now() - this.lastStateRefresh < STATE_REFRESH_INTERVAL_MS) return;
     try {
+      if (!force && (await this.stateVersion()) !== this.knownState) {
+        // Another server process has saved a login since our browser started,
+        // perhaps for another account. Ours is not newer.
+        this.lastStateRefresh = Date.now();
+        return;
+      }
       const state = await captureState(context);
       if (!hasAuthCookies(state.cookies)) return;
       this.lastStateRefresh = Date.now();
@@ -148,6 +162,12 @@ export class AuthManager {
     const tmp = `${this.stateFile}.tmp-${process.pid}`;
     await fs.writeFile(tmp, JSON.stringify(state), { encoding: "utf-8", mode: 0o600 });
     await fs.rename(tmp, this.stateFile);
+    this.knownState = await this.stateVersion();
+  }
+
+  private async stateVersion(): Promise<string | null> {
+    const stat = await fs.stat(this.stateFile).catch(() => null);
+    return stat && `${stat.mtimeMs}:${stat.size}:${stat.ino}`;
   }
 
   // ------------------------------------------------------------------
@@ -215,6 +235,55 @@ export class AuthManager {
   }
 
   /**
+   * Fail if another program has the Chrome profile open. Replacing the profile
+   * under it would leave two logins mixed up. `graceMs` allows a browser that
+   * was just closed to exit.
+   */
+  async assertProfileFree(graceMs = 0): Promise<void> {
+    const deadline = Date.now() + graceMs;
+    while (await isProfileLocked(CONFIG.chromeProfileDir)) {
+      if (Date.now() >= deadline) {
+        throw new ToolError(
+          "BUSY",
+          "Another program, probably a second MCP client, has this server's Chrome profile open",
+          {
+            retryable: true,
+            nextStep: "Ask the user to close the other MCP clients using NotebookLM, then retry.",
+          }
+        );
+      }
+      await sleep(250);
+    }
+  }
+
+  /**
+   * Tidy up after a process that was killed while signing in: put the previous
+   * profile back if its replacement never arrived, and delete the leftovers,
+   * which can hold login cookies.
+   */
+  async recoverInterruptedLogin(): Promise<void> {
+    const current = CONFIG.chromeProfileDir;
+    const parent = path.dirname(current);
+    const names = await fs.readdir(parent).catch(() => [] as string[]);
+    for (const name of names) {
+      if (!name.startsWith(`${path.basename(current)}.`)) continue;
+      const match = /\.(login|previous)-(\d+)-\d+$/.exec(name);
+      if (!match || isProcessAlive(Number(match[2]))) continue;
+      const leftover = path.join(parent, name);
+      const hasCurrent = await fs.stat(current).then(
+        () => true,
+        () => false
+      );
+      if (match[1] === "previous" && !hasCurrent) {
+        log.warning("♻️  Restoring the Chrome profile after an interrupted sign-in");
+        await fs.rename(leftover, current).catch(() => undefined);
+      } else {
+        await fs.rm(leftover, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
+  }
+
+  /**
    * Make a staged login the current one. The browser using the current profile
    * must be closed. If the swap fails, the previous login is put back.
    */
@@ -223,6 +292,7 @@ export class AuthManager {
     const previous = `${current}.previous-${process.pid}-${Date.now()}`;
     let hadPrevious = false;
     try {
+      await this.assertProfileFree(5_000);
       hadPrevious = await rename(current, previous);
       await fs.mkdir(path.dirname(current), { recursive: true });
       await fs.rename(login.profileDir, current);
@@ -237,6 +307,7 @@ export class AuthManager {
         await rename(previous, current).catch(() => undefined);
       }
       await this.discard(login);
+      if (error instanceof ToolError) throw error;
       throw loginFailed(`the new login could not be saved: ${errorMessage(error)}`, error);
     }
     if (hadPrevious) await fs.rm(previous, { recursive: true, force: true }).catch(() => undefined);

@@ -35,6 +35,7 @@ import { addSource, type AddSourceInput } from "../notebooklm/sources.js";
 import "../notebooklm/studio-strategies.js";
 import {
   downloadStudioOutput,
+  forgetGenerations,
   generateStudioOutput,
   getStudioOutputContent,
   getStudioOutputStatus,
@@ -106,33 +107,46 @@ export function createToolHandlers(deps: ToolDependencies): Map<string, ToolHand
   }
 
   /**
-   * Which notebook a call means: an explicit URL, a library id, the live
-   * session's own notebook, or the active notebook — in that order. A
-   * follow-up in a session is never moved to whatever is active by now.
+   * Which notebook a call means: an explicit URL, a library id, the
+   * session's own notebook (even if it has closed since), or the active
+   * notebook — in that order. A follow-up in a session is never moved to
+   * whatever is active by now.
    */
-  function resolveNotebookUrl(args: NotebookArgs, countUse: boolean): string | undefined {
+  function resolveNotebookUrl(
+    args: NotebookArgs,
+    options: { countUse?: boolean; sessionRequired?: boolean }
+  ): string | undefined {
     if (args.notebook_url) return args.notebook_url;
-    const session = args.session_id ? sessions.getSession(args.session_id) : null;
-    if (session && !args.notebook_id) return session.notebookUrl;
+    if (args.session_id && !args.notebook_id) {
+      const own = sessions.notebookOf(args.session_id);
+      if (own) return own;
+      // From before a restart. A question names the notebook it was answered
+      // from; anything else could silently change the wrong notebook.
+      if (options.sessionRequired) throw sessionNotFound(args.session_id);
+    }
     const notebook = args.notebook_id
       ? requireNotebook(args.notebook_id)
       : library.getActiveNotebook();
-    if (notebook && countUse) library.incrementUseCount(notebook.id);
-    return notebook?.url;
+    if (notebook && options.countUse) library.incrementUseCount(notebook.id);
+    return notebook?.url ?? (CONFIG.notebookUrl || undefined);
   }
 
   function onNotebook<T>(
     args: NotebookArgs,
-    options: { countUse?: boolean; reuseIdle?: boolean },
+    options: { countUse?: boolean; reuseIdle?: boolean; resumeQuestion?: string },
     work: (session: BrowserSession) => Promise<T>
   ): Promise<T> {
     return withConfigOverrides(browserOptionOverrides(args.browser_options), () =>
       sessions.withSession(
         {
           sessionId: args.session_id,
-          notebookUrl: resolveNotebookUrl(args, options.countUse ?? false),
+          notebookUrl: resolveNotebookUrl(args, {
+            countUse: options.countUse,
+            sessionRequired: options.reuseIdle,
+          }),
           visible: requestedVisibility(args.show_browser, args.browser_options),
           reuseIdle: options.reuseIdle,
+          resumeQuestion: options.resumeQuestion,
         },
         work
       )
@@ -176,9 +190,9 @@ export function createToolHandlers(deps: ToolDependencies): Map<string, ToolHand
       args.timeout_ms && args.timeout_ms > 0 ? args.timeout_ms : CONFIG.answerTimeoutMs,
       MAX_ANSWER_TIMEOUT_MS
     );
-    const continued = !args.session_id || sessions.getSession(args.session_id) !== null;
 
-    return onNotebook(args, { countUse: true }, async (session) => {
+    return onNotebook(args, { countUse: true, resumeQuestion: args.question }, async (session) => {
+      const continued = !args.session_id || session.opened;
       const { formattedAnswer, citations, note } = await session.ask(args.question, {
         progress: call.progress,
         signal: call.signal,
@@ -206,7 +220,7 @@ export function createToolHandlers(deps: ToolDependencies): Map<string, ToolHand
           : {
               session_note:
                 `Session "${args.session_id}" was no longer live, so this answer comes from a ` +
-                `new conversation without the earlier context.`,
+                `new conversation without the earlier context, on ${session.notebookUrl}.`,
             }),
       };
     });
@@ -229,7 +243,10 @@ export function createToolHandlers(deps: ToolDependencies): Map<string, ToolHand
 
   async function resetSession({ session_id }: { session_id: string }, call: ToolCallContext) {
     if (!sessions.getSession(session_id)) throw sessionNotFound(session_id);
-    await onNotebook({ session_id }, {}, (session) => session.reset(call));
+    await onNotebook({ session_id }, {}, async (session) => {
+      await session.reset(call);
+      forgetGenerations(session.notebookUrl);
+    });
     return { status: "success", message: `Session ${session_id} reset`, session_id };
   }
 
@@ -245,7 +262,7 @@ export function createToolHandlers(deps: ToolDependencies): Map<string, ToolHand
       status: "ok",
       version: VERSION,
       authenticated,
-      notebook_url: active?.url ?? "not configured",
+      notebook_url: active?.url ?? (CONFIG.notebookUrl || "not configured"),
       active_notebook_id: active?.id ?? null,
       active_notebook_name: active?.name ?? null,
       total_notebooks: library.listNotebooks().length,
@@ -288,6 +305,8 @@ export function createToolHandlers(deps: ToolDependencies): Map<string, ToolHand
         }
       }
       await sessions.exclusive(tool, async (closeAll) => {
+        // Before the user signs in for nothing.
+        if (!sessions.usesBaseProfile) await auth.assertProfileFree();
         const login = await auth.loginInStaging({
           visible: requestedVisibility(args.show_browser, args.browser_options) ?? true,
           progress: call.progress,
@@ -321,6 +340,7 @@ export function createToolHandlers(deps: ToolDependencies): Map<string, ToolHand
       sessions.exclusive("cleanup_data", async (closeAll) => {
         // Chrome would write its profile back while it is being deleted.
         await closeAll();
+        await auth.recoverInterruptedLogin();
         const result = await manager.performCleanup("deep", keepLibrary);
         ensureDirectories();
         return cleanupOutcome(result);

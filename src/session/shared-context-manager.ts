@@ -10,7 +10,7 @@ import type { BrowserContext } from "patchright";
 import fs from "fs";
 import path from "path";
 import type { AuthManager } from "../auth/auth-manager.js";
-import { isProfileInUse, launchProfile } from "../browser/launch.js";
+import { isProcessAlive, isProfileInUse, launchProfile } from "../browser/launch.js";
 import { CONFIG } from "../config.js";
 import { Mutex } from "../utils/async.js";
 import { log } from "../utils/logger.js";
@@ -33,6 +33,11 @@ export class SharedContextManager {
   /** True while a browser is running. */
   get isOpen(): boolean {
     return this.live !== null;
+  }
+
+  /** True while the running browser is on the base profile, not a private copy. */
+  get usesBaseProfile(): boolean {
+    return this.live !== null && this.live.isolatedDir === null;
   }
 
   /**
@@ -81,6 +86,7 @@ export class SharedContextManager {
   }
 
   private async launch(headless: boolean): Promise<LiveContext> {
+    await this.authManager.recoverInterruptedLogin();
     const { context, isolatedDir } = await this.openProfile(headless);
     const live: LiveContext = { context, headless, isolatedDir };
     context.on("close", () => {
@@ -167,15 +173,7 @@ async function isUsable(context: BrowserContext): Promise<boolean> {
 
 /** Private profiles are named `instance-<pid>-<timestamp>` after their owner. */
 function ownerIsAlive(name: string): boolean {
-  const pid = Number(/^instance-(\d+)-/.exec(name)?.[1]);
-  if (!pid) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    // EPERM: the process exists but belongs to someone else.
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
+  return isProcessAlive(Number(/^instance-(\d+)-/.exec(name)?.[1]));
 }
 
 async function removeDir(dir: string): Promise<void> {

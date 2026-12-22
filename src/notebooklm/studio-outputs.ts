@@ -457,7 +457,12 @@ export async function triggerViaDialog(
   // since the trigger click; `waitFor` performs a genuine, actively-polled
   // wait (unlike `isVisible({timeout})`, which does not poll at all).
   const dialogVisible = await waitForVisible(dialog, 5_000);
-  if (!dialogVisible) return { warnings };
+  if (!dialogVisible) {
+    // No type starts without its dialog, so nothing is being generated.
+    throw new Error(
+      `The "${label}" Customize dialog did not open, so no generation was started. Try again.`
+    );
+  }
 
   try {
     if (opts.customPrompt) {
@@ -693,6 +698,14 @@ function noteTriggered(page: Page, type: StudioOutputType): void {
 
 function clearInFlight(page: Page, type: StudioOutputType): void {
   IN_FLIGHT.delete(inFlightKey(page, type));
+}
+
+/** Forget what was triggered on a notebook, e.g. because a generation failed. */
+export function forgetGenerations(notebookUrl: string): void {
+  const prefix = `${extractNotebookId(notebookUrl)}/`;
+  for (const key of IN_FLIGHT.keys()) {
+    if (key.startsWith(prefix)) IN_FLIGHT.delete(key);
+  }
 }
 
 /** Elapsed ms since this process triggered `type` on this notebook, else null. */

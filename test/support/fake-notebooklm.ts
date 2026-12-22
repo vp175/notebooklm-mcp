@@ -56,14 +56,21 @@ export const google = {
   answerDelayMs: 300,
   /** Milliseconds the answer pauses halfway, after "Here are the rates:". */
   pauseMs: 0,
+  /** The page stops responding for this long after a question. */
+  freezeMs: 0,
   /** Text instead of a real answer. */
   reply: null as string | null,
   /** Shown as a toast instead of any answer. */
   toast: null as string | null,
   enterWorks: true,
   maxLength: 0,
-  /** Messages already in the notebook, which appear late. */
+  /** Messages already in the notebook, and how late they appear. */
   history: [] as string[],
+  historyDelayMs: 700,
+  /** A notice that is on the page from the start. */
+  notice: null as string | null,
+  /** Clicking a Studio tile opens its dialog. */
+  studioWorks: true,
   notebooks: [] as Array<{ url: string; title: string }>,
   audio: "none" as "none" | "ready",
 };
@@ -88,7 +95,7 @@ export function resetFake(): void {
 
 function notebookPage(): string {
   return `<!doctype html><title>Notebook</title><body>
-<div id="chat"></div><div id="toasts"></div>
+<div id="chat"></div><div id="toasts">${google.notice ? `<div role="alert">${google.notice}</div>` : ""}</div>
 <textarea class="query-box-input" ${google.maxLength ? `maxlength="${google.maxLength}"` : ""}></textarea>
 <button class="submit-button" aria-label="Submit">Send</button>
 <div class="studio-panel">
@@ -98,6 +105,12 @@ function notebookPage(): string {
 <script>
 const box = document.querySelector("textarea"), chat = document.querySelector("#chat");
 const g = ${JSON.stringify(google)};
+const echo = (text) => {
+  const el = document.createElement("div");
+  el.innerHTML = "<div><p></p></div>";
+  el.querySelector("p").textContent = text;
+  return el;
+};
 const message = (text) => {
   const el = document.createElement("div");
   el.className = "to-user-container";
@@ -106,11 +119,19 @@ const message = (text) => {
   chat.append(el);
   return el.firstChild;
 };
-setTimeout(() => g.history.forEach(message), g.history.length ? 700 : 0);
+setTimeout(() => {
+  const later = [...chat.childNodes];
+  g.history.forEach((text) => {
+    chat.append(echo("An earlier question"));
+    message(text);
+  });
+  chat.append(...later);
+}, g.historyDelayMs);
 async function send() {
   const q = box.value;
   if (!q) return;
   box.value = "";
+  chat.append(echo(q));
   const { answerDelayMs, pauseMs, reply, toast } = await (await fetch("/fake/ask", { method: "POST", body: q })).json();
   if (toast) {
     document.querySelector("#toasts").innerHTML = '<div role="alert"></div>';
@@ -118,6 +139,7 @@ async function send() {
     return;
   }
   const el = message("Thinking...");
+  if (g.freezeMs) setTimeout(() => { const end = Date.now() + g.freezeMs; while (Date.now() < end); }, 100);
   setTimeout(() => {
     if (reply) return void (el.textContent = reply);
     if (!pauseMs) return void (el.textContent = "Answer to: " + q + ".");
@@ -132,6 +154,7 @@ box.addEventListener("keydown", (e) => {
 });
 document.querySelector(".submit-button").addEventListener("click", send);
 document.querySelector(".create-artifact-button-container").addEventListener("click", () => {
+  if (!g.studioWorks) return;
   const dialog = document.createElement("mat-dialog-container");
   dialog.setAttribute("role", "dialog");
   dialog.innerHTML = "<button>Generate</button>";

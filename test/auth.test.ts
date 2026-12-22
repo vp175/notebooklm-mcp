@@ -2,6 +2,7 @@
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import {
@@ -12,6 +13,7 @@ import {
   resetFake,
   seen,
 } from "./support/fake-notebooklm.js";
+import { AuthManager } from "../src/auth/auth-manager.js";
 import { CONFIG } from "../src/config.js";
 
 type Mcp = Awaited<ReturnType<typeof connect>>;
@@ -126,6 +128,42 @@ test("automatic login does not hammer a wrong password", async () => {
   const reply = await ask();
   assert.equal(reply.code, "AUTH_FAILED");
   assert.match(reply.error ?? "", /did not accept the configured password/);
+});
+
+test("a profile another program has open is not replaced", async () => {
+  saveLogin();
+  google.signedIn = false;
+  google.userSignsIn = true;
+  const lock = path.join(CONFIG.chromeProfileDir, "SingletonLock");
+  // This very process stands in for the other Chrome.
+  fs.symlinkSync(`${os.hostname()}-${process.pid}`, lock);
+  assert.equal((await mcp.call("re_auth")).code, "BUSY");
+  assert.equal(fs.readFileSync(marker(), "utf-8"), "original profile");
+  assert.equal(seen.launches.length, 0);
+});
+
+test("a login saved by another process is not overwritten with the older one", async () => {
+  saveLogin();
+  assert.equal((await ask()).success, true);
+  const theirs = JSON.stringify({ cookies: [{ ...authCookie(), value: "new" }], origins: [] });
+  fs.writeFileSync(stateFile(), theirs);
+  const auth = new AuthManager();
+  const { context } = await import("./support/fake-notebooklm.js");
+  assert.ok(context);
+  await auth.restoreCookies(context);
+  fs.writeFileSync(stateFile(), theirs + " ");
+  await auth.refreshSavedState(context);
+  assert.equal(fs.readFileSync(stateFile(), "utf-8"), theirs + " ");
+});
+
+test("an interrupted sign-in is repaired on the next start", async () => {
+  saveLogin();
+  const deadPid = 2 ** 22 + 1;
+  fs.renameSync(CONFIG.chromeProfileDir, `${CONFIG.chromeProfileDir}.previous-${deadPid}-1`);
+  fs.mkdirSync(`${CONFIG.chromeProfileDir}.login-${deadPid}-1`);
+  await new AuthManager().recoverInterruptedLogin();
+  assert.equal(fs.readFileSync(marker(), "utf-8"), "original profile");
+  assert.equal(fs.existsSync(`${CONFIG.chromeProfileDir}.login-${deadPid}-1`), false);
 });
 
 test("cleanup_data closes the browser first and leaves nothing behind", async () => {

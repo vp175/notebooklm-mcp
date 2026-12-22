@@ -100,9 +100,23 @@ export class BrowserSession {
           // Closing the session or cancelling the call explains any error the
           // page reports afterwards.
           signal.throwIfAborted();
-          if (attempt > 1 || !isRecoverable(error)) throw error;
-          log.warning(`♻️  [${this.sessionId}] Tab lost (${errorMessage(error)}); reopening it`);
+          if (!isRecoverable(error)) throw error;
+          const lost = this.pending;
           await this.dropPage();
+          if (lost) {
+            // Repeating the work would send the question, and spend quota, twice.
+            throw new ToolError(
+              "OPERATION_FAILED",
+              "The browser tab was lost after the question had been sent, and its answer with it",
+              {
+                retryable: true,
+                nextStep: "Ask again if the answer is still needed. That uses another query.",
+                data: { session_id: this.sessionId },
+              }
+            );
+          }
+          if (attempt > 1) throw error;
+          log.warning(`♻️  [${this.sessionId}] Tab lost (${errorMessage(error)}); reopening it`);
         } finally {
           this.lastActivity = Date.now();
         }
@@ -118,7 +132,7 @@ export class BrowserSession {
    * collects its answer instead of submitting it, and spending quota, twice.
    */
   async ask(question: string, options: AskOptions): Promise<ExtractCitationsResult> {
-    const text = question.replace(/\r\n?/g, "\n").trim();
+    const text = normalizeQuestion(question);
     if (!text) throw new ToolError("INVALID_ARGUMENT", "`question` must not be empty");
     const deadline = Date.now() + options.timeoutMs;
 
@@ -133,11 +147,16 @@ export class BrowserSession {
           // How the earlier question failed does not matter to this one.
           if (!(error instanceof ToolError) || error.code !== "OPERATION_FAILED") throw error;
         });
+        this.pending = null;
       }
       if (!this.pending) await this.submit(page, text, op);
       const answer = await this.collect(page, op, deadline);
+      const result = await this.withCitations(page, answer, options.sourceFormat, op.signal);
+      // Only now is it delivered: a call cancelled before this can be repeated.
+      op.signal.throwIfAborted();
+      this.pending = null;
       this.messageCount++;
-      return this.withCitations(page, answer, options.sourceFormat);
+      return result;
     }, options);
   }
 
@@ -160,6 +179,11 @@ export class BrowserSession {
     );
     await this.dropPage();
     log.info(`🛑 Session ${this.sessionId} closed`);
+  }
+
+  /** The question whose answer has not been collected, if any. */
+  get pendingQuestion(): string | null {
+    return this.pending?.question ?? null;
   }
 
   /** True while an operation is running or queued. */
@@ -329,7 +353,7 @@ export class BrowserSession {
     });
   }
 
-  /** Wait for the pending question's answer and mark it as collected. */
+  /** Wait for the pending question's answer. It stays pending until delivered. */
   private async collect(page: Page, op: OperationContext, deadline: number): Promise<string> {
     const pending = this.pending;
     if (!pending) throw new Error("No question is pending");
@@ -360,18 +384,19 @@ export class BrowserSession {
         }
       );
     }
-    this.pending = null;
     return answer;
   }
 
   private async withCitations(
     page: Page,
     answer: string,
-    format: SourceFormat
+    format: SourceFormat,
+    signal: AbortSignal
   ): Promise<ExtractCitationsResult> {
     try {
-      return await extractCitations(page, answer, format);
+      return await extractCitations(page, answer, format, signal);
     } catch (error) {
+      signal.throwIfAborted();
       log.warning(`⚠️  Citation extraction failed: ${errorMessage(error)}`);
       return {
         citations: [],
@@ -407,6 +432,11 @@ export class BrowserSession {
       retryable: true,
     });
   }
+}
+
+/** The form in which questions are sent and compared. */
+export function normalizeQuestion(question: string): string {
+  return question.replace(/\r\n?/g, "\n").trim();
 }
 
 async function findChatInput(page: Page): Promise<string | null> {

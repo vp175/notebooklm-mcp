@@ -1,8 +1,11 @@
 /** The MCP surface: tools, errors, library, confirmations, Studio, discovery. */
 
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { after, before, beforeEach, test } from "node:test";
 import { connect, google, notebookUrl, resetFake, seen } from "./support/fake-notebooklm.js";
+import { CONFIG } from "../src/config.js";
 import { SERVER_INSTRUCTIONS } from "../src/instructions.js";
 import { NotebookLibrary } from "../src/library/notebook-library.js";
 
@@ -96,6 +99,28 @@ test("a running audio generation is known in every tab and never started twice",
   assert.equal((await mcp.call("get_audio_status", target)).data.result.status, "in_progress");
   assert.equal((await mcp.call("generate_audio", target)).data.result.status, "in_progress");
   assert.equal(seen.generated, 1);
+});
+
+test("a generation that never started can be started again", async () => {
+  const target = { notebook_url: notebookUrl(6) };
+  google.studioWorks = false;
+  const failed = await mcp.call("generate_audio", target);
+  assert.equal(failed.code, "OPERATION_FAILED");
+  google.studioWorks = true;
+  await mcp.call("reset_session", { session_id: failed.data.session_id });
+  assert.equal((await mcp.call("generate_audio", target)).data.result.status, "started");
+});
+
+test("a damaged library file empties no other process", async () => {
+  const file = path.join(CONFIG.dataDir, "library.json");
+  const other = new NotebookLibrary();
+  const before = other.listNotebooks().length;
+  assert.ok(before > 0);
+  fs.writeFileSync(file, "{ broken");
+  assert.equal((await mcp.call("list_notebooks")).data.notebooks.length, before);
+  assert.equal(other.listNotebooks().length, before);
+  other.addNotebook(entry(5, "After the damage"));
+  assert.equal((await mcp.call("list_notebooks")).data.notebooks.length, before + 1);
 });
 
 test("status checks reuse one tab", async () => {

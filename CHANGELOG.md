@@ -23,7 +23,8 @@ selectors are unchanged.
 - An unknown or hidden tool is rejected with `InvalidParams` (-32602), as the
   MCP specification says, instead of `MethodNotFound`.
 - Calls that would end other calls (`setup_auth`, `re_auth`, `cleanup_data`,
-  switching the window mode) fail with `BUSY` while those are running.
+  switching the window mode) fail with `BUSY` while those are running. Switching
+  the window mode also does so while an answer is waiting to be collected.
 - Node.js 20.3 or later is required.
 
 ### Fixed
@@ -50,6 +51,15 @@ selectors are unchanged.
   started twice.
 - Notebooks added through another MCP client did not show up until a restart.
 - Startup cleanup could delete the private profile of another running server.
+- A question was sent again when its tab was lost or stalled. A stall is now
+  waited out, and a lost tab is reported.
+- Chat history that loaded late could be returned as the answer.
+- A `session_id` whose session had closed moved the call to the active
+  notebook. It now stays on its own notebook; after a restart, tools other than
+  `ask_question` fail with `SESSION_NOT_FOUND`.
+- A sign-in replaced the Chrome profile while another program had it open
+  (detected on macOS and Linux; Windows itself refuses the replacement).
+- A Studio generation whose dialog never opened was reported as started.
 
 ### Added
 

@@ -16,7 +16,7 @@ import { extractNotebookId, parseNotebookUrl } from "../library/notebook-library
 import type { SessionInfo } from "../types.js";
 import { Mutex } from "../utils/async.js";
 import { log } from "../utils/logger.js";
-import { BrowserSession } from "./browser-session.js";
+import { BrowserSession, normalizeQuestion } from "./browser-session.js";
 import { SharedContextManager } from "./shared-context-manager.js";
 
 export interface SessionTarget {
@@ -31,10 +31,21 @@ export interface SessionTarget {
    * instead of opening another tab. For calls that do not touch the chat.
    */
   reuseIdle?: boolean;
+  /**
+   * Without a `sessionId`, return to the session still waiting for the answer
+   * to this question. A client that gave up on the first question of a
+   * conversation never learned the session's id.
+   */
+  resumeQuestion?: string;
 }
+
+/** How many closed sessions' notebooks are remembered. */
+const MAX_REMEMBERED = 200;
 
 export class SessionManager {
   private readonly sessions = new Map<string, BrowserSession>();
+  /** Notebooks of closed sessions, so a late follow-up does not land elsewhere. */
+  private readonly formerNotebooks = new Map<string, string>();
   /** How many calls are using each session. */
   private readonly holds = new Map<string, number>();
   /** Calls using the browser without a session. */
@@ -142,7 +153,22 @@ export class SessionManager {
   /** Switching between a visible and a hidden browser restarts it. */
   private async applyVisibility(visible: boolean | undefined): Promise<void> {
     if (this.browser.needsRestartFor(visible)) {
-      this.assertIdle(`switch to a ${visible ? "visible" : "hidden"} browser`);
+      const mode = visible ? "visible" : "hidden";
+      this.assertIdle(`switch to a ${mode} browser`);
+      const waiting = [...this.sessions.values()].find((s) => s.pendingQuestion !== null);
+      if (waiting) {
+        throw new ToolError(
+          "BUSY",
+          `Switching to a ${mode} browser would lose the pending answer in session ${waiting.sessionId}`,
+          {
+            retryable: true,
+            nextStep:
+              "Collect it first by repeating its question without `show_browser`, or drop it with " +
+              "`reset_session`.",
+            data: { session_id: waiting.sessionId, pending_question: waiting.pendingQuestion },
+          }
+        );
+      }
       await this.closeEverything();
     }
     // Launch now, while the preference is known. Sessions take what is running.
@@ -177,6 +203,15 @@ export class SessionManager {
         });
       }
       await this.remove(existing);
+    } else if (!target.sessionId && target.resumeQuestion !== undefined) {
+      const question = normalizeQuestion(target.resumeQuestion);
+      const waiting = [...this.sessions.values()].find(
+        (s) =>
+          s.pendingQuestion === question &&
+          extractNotebookId(s.notebookUrl) === notebook.notebookId &&
+          this.holdsOn(s.sessionId) === 0
+      );
+      if (waiting) return waiting;
     } else if (!target.sessionId && target.reuseIdle) {
       const idle = [...this.sessions.values()]
         .filter((s) => extractNotebookId(s.notebookUrl) === notebook.notebookId)
@@ -202,7 +237,12 @@ export class SessionManager {
   private async evictOne(): Promise<void> {
     const oldest = [...this.sessions.values()]
       .filter((s) => this.holdsOn(s.sessionId) === 0)
-      .sort((a, b) => a.lastActivity - b.lastActivity)[0];
+      .sort(
+        (a, b) =>
+          // Those with an answer to collect go last.
+          Number(a.pendingQuestion !== null) - Number(b.pendingQuestion !== null) ||
+          a.lastActivity - b.lastActivity
+      )[0];
     if (!oldest) {
       throw new ToolError("BUSY", `All ${CONFIG.maxSessions} sessions are in use`, {
         retryable: true,
@@ -223,6 +263,11 @@ export class SessionManager {
 
   private async remove(session: BrowserSession): Promise<void> {
     if (this.sessions.get(session.sessionId) === session) this.sessions.delete(session.sessionId);
+    this.formerNotebooks.set(session.sessionId, session.notebookUrl);
+    for (const id of this.formerNotebooks.keys()) {
+      if (this.formerNotebooks.size <= MAX_REMEMBERED) break;
+      this.formerNotebooks.delete(id);
+    }
     await session.close();
   }
 
@@ -276,6 +321,16 @@ export class SessionManager {
   // ------------------------------------------------------------------
   // Queries
   // ------------------------------------------------------------------
+
+  /** The notebook a session works on, or worked on before it was closed. */
+  notebookOf(sessionId: string): string | null {
+    return this.sessions.get(sessionId)?.notebookUrl ?? this.formerNotebooks.get(sessionId) ?? null;
+  }
+
+  /** Whether a browser of ours is running on the base Chrome profile. */
+  get usesBaseProfile(): boolean {
+    return this.browser.usesBaseProfile;
+  }
 
   getSession(sessionId: string): BrowserSession | null {
     return this.sessions.get(sessionId) ?? null;

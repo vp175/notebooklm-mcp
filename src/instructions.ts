@@ -10,7 +10,7 @@ Getting started
 
 Conversations
 - \`ask_question\` returns a \`session_id\`. Pass it back for follow-ups: NotebookLM then keeps the context. A session stays on its own notebook, whichever is active. Omit it for an unrelated question or another notebook.
-- An answer can take from seconds to several minutes. If a call fails with code \`ANSWER_PENDING\`, times out or is cancelled, ask exactly the same question again with the same \`session_id\` to collect the answer; it is not asked twice.
+- An answer can take from seconds to several minutes. If a call fails with code \`ANSWER_PENDING\`, times out or is cancelled, ask exactly the same question again with the same \`session_id\` to collect the answer; it is not asked twice. If you never received a \`session_id\`, ask it again without one.
 - Queries are limited per day (about 50 on free accounts), so ask complete questions.
 
 Audio and other Studio outputs

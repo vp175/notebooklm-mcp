@@ -186,6 +186,8 @@ export class NotebookLibrary {
   private library: Library;
   /** Identifies the file content `library` was read from; see {@link current}. */
   private loadedVersion: string | null = null;
+  /** Damaged copies older than the library in memory. */
+  private readonly knownQuarantined = new Set<string>();
   private changeListeners: Array<() => void> = [];
   /**
    * Set when library.json could not be read AND could not be moved aside.
@@ -227,6 +229,7 @@ export class NotebookLibrary {
     this.libraryPath = path.join(CONFIG.dataDir, "library.json");
     this.lockPath = path.join(CONFIG.dataDir, "library.lock");
     this.library = this.bootstrapLibrary();
+    this.rememberQuarantined();
     this.loadedVersion = this.fileVersion();
 
     log.info("📚 NotebookLibrary initialized");
@@ -292,14 +295,37 @@ export class NotebookLibrary {
       const known = this.loadedVersion !== null;
       this.loadedVersion = version;
       if (version === null) {
-        // Deleted, e.g. by cleanup_data. Do not bring its content back.
-        this.library = this.createDefaultLibrary();
+        // Deleted by cleanup_data: do not bring its content back. Moved aside
+        // as damaged by another process: what we hold is the good copy.
+        if (!this.hasQuarantinedCopy()) this.library = this.createDefaultLibrary();
       } else {
-        this.library = this.readLibraryFromDisk() ?? this.library;
+        const read = this.readLibraryFromDisk();
+        if (read) {
+          this.library = read;
+          this.rememberQuarantined();
+        }
       }
       if (known) this.notifyChanged();
     }
     return this.library;
+  }
+
+  /** Whether a damaged library was moved aside since this process last read a good one. */
+  private hasQuarantinedCopy(): boolean {
+    return this.quarantinedFiles().some((name) => !this.knownQuarantined.has(name));
+  }
+
+  private rememberQuarantined(): void {
+    for (const name of this.quarantinedFiles()) this.knownQuarantined.add(name);
+  }
+
+  private quarantinedFiles(): string[] {
+    try {
+      const names = fs.readdirSync(path.dirname(this.libraryPath));
+      return names.filter((name) => name.startsWith("library.corrupt-"));
+    } catch {
+      return [];
+    }
   }
 
   private fileVersion(): string | null {
@@ -362,8 +388,8 @@ export class NotebookLibrary {
       // The file is gone because WE moved it: keep the notebooks in memory.
       this.loadedVersion = null;
       log.error(
-        `  🚑 Damaged library moved to ${target} — continuing with an EMPTY library. ` +
-          `Your notebooks are still in that file; recover them before re-registering.`
+        `  🚑 Damaged library moved to ${target} — continuing with the last good copy ` +
+          `in memory, if there is one. The damaged file is kept for recovery.`
       );
     } catch (error) {
       this.saveBlockedReason =
@@ -468,6 +494,7 @@ export class NotebookLibrary {
       this.writeLibraryAtomic(library);
       this.library = library;
       this.loadedVersion = this.fileVersion();
+      this.rememberQuarantined();
       log.success(`  💾 Library saved (${library.notebooks.length} notebooks)`);
       this.notifyChanged();
     } catch (error) {
