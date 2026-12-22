@@ -9,8 +9,8 @@
  *      so loops never noticed they were operating on dead pages.
  *
  * `safeSleep` falls back to a Node `setTimeout` when the page sleep returns
- * suspiciously fast. `pageIsAlive` runs a tiny `evaluate` with a hard ceiling
- * so callers can detect a dead renderer without blocking. `isRecoverable`
+ * suspiciously fast. `withPageTimeout` puts a hard ceiling on page calls so
+ * callers can detect a dead renderer without blocking. `isRecoverable`
  * recognises the common patchright/playwright disconnect strings so that
  * higher-level recovery code can rebuild the context instead of bailing.
  */
@@ -36,22 +36,24 @@ export async function safeSleep(page: Page, ms: number): Promise<void> {
 }
 
 /**
- * Returns `true` if the page responds to a trivial `evaluate` within the
- * health-check budget. Returns `false` for crashed, frozen or disconnected
- * pages — never throws.
+ * Bound a page operation that has no timeout of its own (`evaluate`,
+ * `allInnerTexts`, ...): a wedged renderer never answers those. The error
+ * counts as {@link isRecoverable}, so the session is rebuilt.
  */
-export async function pageIsAlive(page: Page, budgetMs: number = 1_500): Promise<boolean> {
-  if (page.isClosed()) return false;
+export async function withPageTimeout<T>(op: Promise<T>, ms: number = 10_000): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
   try {
-    await Promise.race([
-      page.evaluate(() => true),
-      new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error("health check timed out")), budgetMs)
-      ),
+    return await Promise.race([
+      op,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("Browser page is unresponsive: health check timed out")),
+          ms
+        );
+      }),
     ]);
-    return true;
-  } catch {
-    return false;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -60,10 +62,11 @@ const RECOVERABLE_PATTERNS: readonly RegExp[] = [
   /Page closed/i,
   /Target closed/i,
   /Browser has been closed/i,
-  /Browser context has been closed/i,
+  /context .* closed/i,
   /Target crashed/i,
   /WebSocket .* (closed|disconnected)/i,
   /page is unresponsive/i,
+  /page crashed/i,
   /health check timed out/i,
 ];
 

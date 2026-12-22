@@ -2,13 +2,14 @@
  * Configuration for NotebookLM MCP Server
  *
  * Config Priority (highest to lowest):
- * 1. Hardcoded Defaults (works out of the box!)
- * 2. Environment Variables (optional, for advanced users)
- * 3. Tool Parameters (passed by Claude at runtime)
+ * 1. Tool Parameters (per call)
+ * 2. Environment Variables
+ * 3. Hardcoded Defaults (works out of the box!)
  *
  * No config.json file needed - all settings via ENV or tool parameters!
  */
 
+import { AsyncLocalStorage } from "async_hooks";
 import envPaths from "env-paths";
 import fs from "fs";
 import path from "path";
@@ -42,6 +43,11 @@ export const NOTEBOOK_APP_DOMAINS = [
   "https://notebook.google.com/",
   "https://notebooklm.google.com/",
 ] as const;
+
+/** Google's sign-in host: a notebook page that lands here is signed out. */
+export function isGoogleLoginUrl(url: string): boolean {
+  return url.startsWith("https://accounts.google.com/");
+}
 
 export function isNotebookAppUrl(url: string): boolean {
   return NOTEBOOK_APP_DOMAINS.some((domain) => url.startsWith(domain));
@@ -83,6 +89,14 @@ export interface Config {
   typingWpmMax: number;
   minDelayMs: number;
   maxDelayMs: number;
+  /**
+   * Ceiling on time spent typing one text keystroke by keystroke; whatever is
+   * left is pasted in one go, as a person would with a long prompt.
+   */
+  typingMaxMs: number;
+
+  // Browser locale. An empty timezone means "use this machine's".
+  timezoneId: string;
 
   // Paths
   configDir: string;
@@ -142,6 +156,8 @@ const DEFAULTS: Config = {
   typingWpmMax: 240,
   minDelayMs: 100,
   maxDelayMs: 400,
+  typingMaxMs: 4000,
+  timezoneId: "",
 
   // Paths (cross-platform via env-paths)
   configDir: paths.config,
@@ -239,6 +255,8 @@ function applyEnvOverrides(config: Config): Config {
     typingWpmMax: parseInteger(process.env.TYPING_WPM_MAX, config.typingWpmMax),
     minDelayMs: parseInteger(process.env.MIN_DELAY_MS, config.minDelayMs),
     maxDelayMs: parseInteger(process.env.MAX_DELAY_MS, config.maxDelayMs),
+    typingMaxMs: parseInteger(process.env.TYPING_MAX_MS, config.typingMaxMs),
+    timezoneId: process.env.BROWSER_TIMEZONE || config.timezoneId,
     notebookDescription: process.env.NOTEBOOK_DESCRIPTION || config.notebookDescription,
     notebookTopics: parseArray(process.env.NOTEBOOK_TOPICS, config.notebookTopics),
     notebookContentTypes: parseArray(
@@ -282,10 +300,31 @@ function buildConfig(): Config {
   return applyEnvOverrides(DEFAULTS);
 }
 
+/** Overrides belonging to the tool call currently executing. */
+const callOverrides = new AsyncLocalStorage<Partial<Config>>();
+
 /**
- * Global configuration instance
+ * Global configuration.
+ *
+ * Reads resolve against the current call's overrides first (see
+ * {@link withConfigOverrides}) and the process-wide values second, so the
+ * browser layer can keep reading `CONFIG.x` while concurrent calls with
+ * different `browser_options` stay isolated from each other.
  */
-export const CONFIG: Config = buildConfig();
+export const CONFIG: Config = new Proxy(buildConfig(), {
+  get(target, key, receiver) {
+    const overrides = callOverrides.getStore();
+    if (overrides && Object.prototype.hasOwnProperty.call(overrides, key)) {
+      return overrides[key as keyof Config];
+    }
+    return Reflect.get(target, key, receiver);
+  },
+});
+
+/** Run `fn` with `overrides` visible through {@link CONFIG}, for this call only. */
+export function withConfigOverrides<T>(overrides: Partial<Config>, fn: () => T): T {
+  return Object.keys(overrides).length === 0 ? fn() : callOverrides.run(overrides, fn);
+}
 
 /**
  * Ensure all required directories exist
@@ -300,9 +339,8 @@ export function ensureDirectories(): void {
   ];
 
   for (const dir of dirs) {
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
-    }
+    // Owner-only: these hold live Google session cookies.
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
 }
 
@@ -330,53 +368,47 @@ export interface BrowserOptions {
 }
 
 /**
- * Apply browser options to CONFIG (returns modified copy, doesn't mutate global CONFIG)
+ * Whether the caller asked for a visible browser. `undefined` means "no
+ * preference": use whatever is already running. `show_browser` wins over
+ * `browser_options`, and `show` wins over `headless`.
  */
-export function applyBrowserOptions(options?: BrowserOptions, legacyShowBrowser?: boolean): Config {
-  const config = { ...CONFIG };
+export function requestedVisibility(
+  showBrowser?: boolean,
+  options?: BrowserOptions
+): boolean | undefined {
+  if (showBrowser !== undefined) return showBrowser;
+  if (options?.show !== undefined) return options.show;
+  if (options?.headless !== undefined) return !options.headless;
+  return undefined;
+}
 
-  // Handle legacy show_browser parameter
-  if (legacyShowBrowser !== undefined) {
-    config.headless = !legacyShowBrowser;
+/** Translate a call's `browser_options` into config overrides. */
+export function browserOptionOverrides(options?: BrowserOptions): Partial<Config> {
+  const out: Partial<Config> = {};
+  if (!options) return out;
+
+  // Only a positive, finite timeout is applied: 0 reaches Playwright as
+  // "no timeout at all", which pinned the session forever.
+  const timeout = options.timeout_ms;
+  if (typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0) {
+    out.browserTimeout = timeout;
   }
-
-  // Apply browser_options (takes precedence over legacy parameter)
-  if (options) {
-    if (options.show !== undefined) {
-      config.headless = !options.show;
-    }
-    if (options.headless !== undefined) {
-      config.headless = options.headless;
-    }
-    // Only a positive, finite timeout is applied: 0 reaches Playwright as
-    // "no timeout at all", which pinned the session forever.
-    if (
-      typeof options.timeout_ms === "number" &&
-      Number.isFinite(options.timeout_ms) &&
-      options.timeout_ms > 0
-    ) {
-      config.browserTimeout = options.timeout_ms;
-    }
-    if (options.stealth) {
-      const s = options.stealth;
-      if (s.enabled !== undefined) config.stealthEnabled = s.enabled;
-      if (s.random_delays !== undefined) config.stealthRandomDelays = s.random_delays;
-      if (s.human_typing !== undefined) config.stealthHumanTyping = s.human_typing;
-      if (s.mouse_movements !== undefined) config.stealthMouseMovements = s.mouse_movements;
-      if (s.typing_wpm_min !== undefined) config.typingWpmMin = s.typing_wpm_min;
-      if (s.typing_wpm_max !== undefined) config.typingWpmMax = s.typing_wpm_max;
-      if (s.delay_min_ms !== undefined) config.minDelayMs = s.delay_min_ms;
-      if (s.delay_max_ms !== undefined) config.maxDelayMs = s.delay_max_ms;
-    }
-    if (options.viewport) {
-      config.viewport = {
-        width: options.viewport.width ?? config.viewport.width,
-        height: options.viewport.height ?? config.viewport.height,
-      };
-    }
+  const s = options.stealth;
+  if (s?.enabled !== undefined) out.stealthEnabled = s.enabled;
+  if (s?.random_delays !== undefined) out.stealthRandomDelays = s.random_delays;
+  if (s?.human_typing !== undefined) out.stealthHumanTyping = s.human_typing;
+  if (s?.mouse_movements !== undefined) out.stealthMouseMovements = s.mouse_movements;
+  if (s?.typing_wpm_min !== undefined) out.typingWpmMin = s.typing_wpm_min;
+  if (s?.typing_wpm_max !== undefined) out.typingWpmMax = s.typing_wpm_max;
+  if (s?.delay_min_ms !== undefined) out.minDelayMs = s.delay_min_ms;
+  if (s?.delay_max_ms !== undefined) out.maxDelayMs = s.delay_max_ms;
+  if (options.viewport) {
+    out.viewport = {
+      width: options.viewport.width ?? CONFIG.viewport.width,
+      height: options.viewport.height ?? CONFIG.viewport.height,
+    };
   }
-
-  return config;
+  return out;
 }
 
 // Create directories on import

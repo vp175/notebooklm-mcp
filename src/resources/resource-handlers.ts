@@ -29,13 +29,11 @@ function buildPromptMessages(
           type: "text",
           text:
             "Set up NotebookLM authentication for the first time:\n" +
-            "1. Call `setup_auth` with `show_browser: true`. A Chrome window " +
+            "1. Call `setup_auth`. A Chrome window " +
             "opens — the human logs into their Google account (up to 10 " +
             "minutes).\n" +
             "2. Call `get_health` and confirm `authenticated: true`.\n" +
-            "3. If `get_health` still reports unauthenticated after step 1, " +
-            "wait 30 seconds and re-check — the login may still be in " +
-            "progress in the visible browser window.",
+            "3. If `setup_auth` failed, follow its `next_step`.",
         },
       },
     ];
@@ -48,8 +46,8 @@ function buildPromptMessages(
           type: "text",
           text:
             "Repair a broken NotebookLM session:\n" +
-            "1. Call `re_auth` with `show_browser: true` to wipe stored " +
-            "auth and log in again.\n" +
+            "1. Call `re_auth`. A Chrome window opens and the human logs in " +
+            "again. The old login is replaced once that has succeeded.\n" +
             "2. Call `get_health` and confirm `authenticated: true`.\n" +
             "3. If the notebook itself is inaccessible after re-auth, " +
             "confirm the notebook URL is still valid with `get_notebook` " +

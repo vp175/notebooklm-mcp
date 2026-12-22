@@ -1,447 +1,345 @@
 /**
- * Session Manager
+ * Keeps track of the live sessions and decides which one a call runs on.
  *
- * Manages multiple parallel browser sessions for NotebookLM API
- *
- * Features:
- * - Session lifecycle management
- * - Auto-cleanup of inactive sessions
- * - Resource limits (max concurrent sessions)
- * - Shared PERSISTENT browser fingerprint (ONE context for all sessions)
- *
- * Based on the Python implementation from session_manager.py
+ * Every tool that touches the browser goes through {@link withSession},
+ * {@link withBrowser} or {@link exclusive}. They register the call before any
+ * browser work starts, so nothing in use is ever evicted, expired, or closed
+ * by a browser restart.
  */
 
-import type { AuthManager } from "../auth/auth-manager.js";
-import { BrowserSession } from "./browser-session.js";
-import { SharedContextManager } from "./shared-context-manager.js";
-import { CONFIG } from "../config.js";
-import { log } from "../utils/logger.js";
-import type { SessionInfo } from "../types.js";
-import { parseNotebookUrl } from "../library/notebook-library.js";
+import type { BrowserContext } from "patchright";
 import { randomBytes } from "crypto";
+import type { AuthManager } from "../auth/auth-manager.js";
+import { CONFIG } from "../config.js";
+import { ToolError } from "../errors.js";
+import { extractNotebookId, parseNotebookUrl } from "../library/notebook-library.js";
+import type { SessionInfo } from "../types.js";
+import { Mutex } from "../utils/async.js";
+import { log } from "../utils/logger.js";
+import { BrowserSession, normalizeQuestion } from "./browser-session.js";
+import { SharedContextManager } from "./shared-context-manager.js";
+
+export interface SessionTarget {
+  /** Continue this session, or create one under this id. */
+  sessionId?: string;
+  /** Required unless `sessionId` names a live session. */
+  notebookUrl?: string;
+  /** Window mode; `undefined` keeps whatever is running. */
+  visible?: boolean;
+  /**
+   * Without a `sessionId`, borrow an idle session already open on the notebook
+   * instead of opening another tab. For calls that do not touch the chat.
+   */
+  reuseIdle?: boolean;
+  /**
+   * Without a `sessionId`, return to the session still waiting for the answer
+   * to this question. A client that gave up on the first question of a
+   * conversation never learned the session's id.
+   */
+  resumeQuestion?: string;
+}
+
+/** How many closed sessions' notebooks are remembered. */
+const MAX_REMEMBERED = 200;
 
 export class SessionManager {
-  private authManager: AuthManager;
-  private sharedContextManager: SharedContextManager;
-  private sessions: Map<string, BrowserSession> = new Map();
-  private maxSessions: number;
-  private sessionTimeout: number;
-  private cleanupInterval?: NodeJS.Timeout;
-  /**
-   * Sessions currently executing a tool operation, REFCOUNTED. The idle
-   * sweeper and the max-sessions eviction both skip these: `lastActivity` does
-   * not advance during a long operation, so without this a session gets closed
-   * underneath the request that is using it.
-   *
-   * A plain Set was wrong: with two overlapping operations on one session (a
-   * client issuing parallel tool calls, or two HTTP exchanges), the FIRST to
-   * finish deleted the entry while the second was still running, and the
-   * sweeper could then close the page mid-operation. The count only reaches
-   * zero when the last operation returns.
-   */
-  private busySessions: Map<string, number> = new Map();
+  private readonly sessions = new Map<string, BrowserSession>();
+  /** Notebooks of closed sessions, so a late follow-up does not land elsewhere. */
+  private readonly formerNotebooks = new Map<string, string>();
+  /** How many calls are using each session. */
+  private readonly holds = new Map<string, number>();
+  /** Calls using the browser without a session. */
+  private browserHolds = 0;
+  /** What currently has the browser to itself, if anything. */
+  private exclusiveOwner: string | null = null;
+  /** Serialises opening, choosing and closing sessions. */
+  private readonly structure = new Mutex();
+  private readonly browser: SharedContextManager;
+  private readonly sweeper: NodeJS.Timeout;
+  private lastUse = Date.now();
 
-  /** True while at least one operation holds this session. */
-  private isBusy(sessionId: string): boolean {
-    return (this.busySessions.get(sessionId) ?? 0) > 0;
+  constructor(private readonly authManager: AuthManager) {
+    this.browser = new SharedContextManager(authManager);
+    const everySeconds = Math.max(15, Math.min(CONFIG.sessionTimeout / 2, 300));
+    this.sweeper = setInterval(() => {
+      this.sweep().catch((error) => log.warning(`⚠️  Idle cleanup failed: ${error}`));
+    }, everySeconds * 1000);
+    this.sweeper.unref();
   }
 
-  constructor(authManager: AuthManager) {
-    this.authManager = authManager;
-    this.sharedContextManager = new SharedContextManager(authManager);
-    this.maxSessions = CONFIG.maxSessions;
-    this.sessionTimeout = CONFIG.sessionTimeout;
+  // ------------------------------------------------------------------
+  // Running work
+  // ------------------------------------------------------------------
 
-    log.info("🎯 SessionManager initialized");
-    log.info(`  Max sessions: ${this.maxSessions}`);
-    log.info(
-      `  Timeout: ${this.sessionTimeout}s (${Math.floor(this.sessionTimeout / 60)} minutes)`
-    );
-
-    this.startIdleSweeper();
-  }
-
-  /**
-   * (Re)start the periodic idle-session sweep.
-   *
-   * Restartable because `closeAllSessions()` stops it, and that is called by
-   * `setup_auth` and `re_auth` as well as by shutdown — so after either of
-   * those the sweeper was DEAD for the rest of the process and idle sessions
-   * accumulated until max-sessions eviction kicked in.
-   */
-  private startIdleSweeper(): void {
-    if (this.cleanupInterval) return;
-    const cleanupIntervalSeconds = Math.max(60, Math.min(Math.floor(this.sessionTimeout / 2), 300));
-    this.cleanupInterval = setInterval(() => {
-      this.cleanupInactiveSessions().catch((error) => {
-        log.warning(`⚠️  Error during automatic session cleanup: ${error}`);
-      });
-    }, cleanupIntervalSeconds * 1000);
-    this.cleanupInterval.unref();
-  }
-
-  /**
-   * Generate a unique session ID
-   */
-  private generateSessionId(): string {
-    return randomBytes(4).toString("hex");
-  }
-
-  /**
-   * Get the shared authenticated browser context directly, without
-   * creating a per-notebook session. For tools that operate on the
-   * account level (e.g. discover_notebooks) rather than one notebook.
-   */
-  async getSharedContext(overrideHeadless?: boolean) {
-    return this.sharedContextManager.getOrCreateContext(overrideHeadless);
-  }
-
-  /**
-   * Get existing session or create a new one
-   *
-   * @param sessionId Optional session ID to reuse existing session
-   * @param notebookUrl Notebook URL for the session
-   * @param overrideHeadless Optional override for headless mode (true = show browser)
-   */
-  async getOrCreateSession(
-    sessionId?: string,
-    notebookUrl?: string,
-    overrideHeadless?: boolean
-  ): Promise<BrowserSession> {
-    // Determine target notebook URL
-    const rawUrl = (notebookUrl || CONFIG.notebookUrl || "").trim();
-    if (!rawUrl) {
-      throw new Error("Notebook URL is required to create a session");
-    }
-
-    // Hard allowlist. `startsWith("http")` was the ONLY check, so any caller
-    // (or any URL previously stored in library.json, which was equally
-    // unvalidated) could point this at an arbitrary origin — and the session
-    // then drives the SIGNED-IN, persistent Chrome profile there, exposes the
-    // Google session storage this server restores to that page, and returns
-    // whatever text it finds as if it were a NotebookLM answer.
-    const parsed = parseNotebookUrl(rawUrl);
-    if (!parsed) {
-      throw new Error(
-        `Refusing to open "${rawUrl}": not a NotebookLM notebook URL. ` +
-          `Expected https://notebook.google.com/notebook/<uuid> ` +
-          `(legacy https://notebooklm.google.com/notebook/<uuid> is also accepted).`
-      );
-    }
-    const targetUrl = parsed.url;
-
-    // Generate ID if not provided
-    if (!sessionId) {
-      sessionId = this.generateSessionId();
-      log.info(`🆕 Auto-generated session ID: ${sessionId}`);
-    }
-
-    // Check if browser visibility mode needs to change
-    if (overrideHeadless !== undefined) {
-      if (this.sharedContextManager.needsHeadlessModeChange(overrideHeadless)) {
-        log.warning(
-          `🔄 Browser visibility changed - closing all sessions to recreate browser context...`
-        );
-        const currentMode = this.sharedContextManager.getCurrentHeadlessMode();
-        log.info(
-          `  Switching from ${currentMode ? "HEADLESS" : "VISIBLE"} to ${overrideHeadless ? "VISIBLE" : "HEADLESS"}`
-        );
-
-        // A visibility flip tears down the shared context, so it closes EVERY
-        // session — including ones other callers are mid-operation on. Refuse
-        // rather than fail them with an unexplained "Target closed".
-        if (this.busySessions.size > 0) {
-          throw new Error(
-            `Cannot change browser visibility while ${this.busySessions.size} session(s) are ` +
-              `mid-operation — that would close their pages. Retry once they finish.`
-          );
-        }
-        // Close all sessions (they all use the same context)
-        await this.closeAllSessions();
-        log.success(`  ✅ All sessions closed, browser context will be recreated with new mode`);
-      }
-    }
-
-    // Return existing session if found
-    if (this.sessions.has(sessionId)) {
-      const session = this.sessions.get(sessionId)!;
-      // Compare CANONICAL forms. A session opened from a stored legacy-host
-      // URL and a request naming the same notebook on the current host are the
-      // same notebook; a raw string comparison treated them as different and
-      // silently destroyed the session to "retarget" it at itself.
-      const sessionCanonical = parseNotebookUrl(session.notebookUrl)?.url ?? session.notebookUrl;
-      if (sessionCanonical !== targetUrl) {
-        // Retargeting closes the page. Refuse while another call is using it —
-        // silently closing a busy session fails that call with an unexplained
-        // "Target closed".
-        if (this.isBusy(sessionId)) {
-          throw new Error(
-            `Session ${sessionId} is busy with another operation and is open on a different ` +
-              `notebook. Wait for it to finish, or omit session_id to work in a new session.`
-          );
-        }
-        log.warning(`♻️  Replacing session ${sessionId} with new notebook URL`);
-        await session.close();
-        this.sessions.delete(sessionId);
-      } else {
-        session.updateActivity();
-        log.success(`♻️  Reusing existing session ${sessionId}`);
-        return session;
-      }
-    }
-
-    // Check if we need to free up space
-    if (this.sessions.size >= this.maxSessions) {
-      log.warning(`⚠️  Max sessions (${this.maxSessions}) reached, cleaning up...`);
-      const freed = await this.cleanupOldestSession();
-      if (!freed) {
-        throw new Error(
-          `Max sessions (${this.maxSessions}) reached and no inactive sessions to clean up`
-        );
-      }
-    }
-
-    // Create new session
-    log.info(`🆕 Creating new session ${sessionId}...`);
-    if (overrideHeadless !== undefined) {
-      log.info(`  Show browser: ${overrideHeadless}`);
-    }
+  /** Run `work` on the session `target` describes, creating it when needed. */
+  async withSession<T>(
+    target: SessionTarget,
+    work: (session: BrowserSession) => Promise<T>
+  ): Promise<T> {
+    const session = await this.structure.run(async () => {
+      this.assertNotExclusive();
+      await this.applyVisibility(target.visible);
+      const chosen = await this.chooseSession(target);
+      this.holds.set(chosen.sessionId, this.holdsOn(chosen.sessionId) + 1);
+      return chosen;
+    });
     try {
-      // Ensure the shared context exists (ONE fingerprint for all sessions!)
-      await this.sharedContextManager.getOrCreateContext(overrideHeadless);
-
-      // Create and initialize session
-      const session = new BrowserSession(
-        sessionId,
-        this.sharedContextManager,
-        this.authManager,
-        targetUrl
-      );
-      await session.init();
-
-      this.sessions.set(sessionId, session);
-      log.success(
-        `✅ Session ${sessionId} created (${this.sessions.size}/${this.maxSessions} active)`
-      );
-      return session;
-    } catch (error) {
-      log.error(`❌ Failed to create session: ${error}`);
-      throw error;
-    }
-  }
-
-  /**
-   * Get an existing session by ID
-   */
-  getSession(sessionId: string): BrowserSession | null {
-    return this.sessions.get(sessionId) || null;
-  }
-
-  /**
-   * Run `fn` with a session marked busy, so neither the idle sweeper nor the
-   * max-sessions eviction can close it mid-operation. Always releases, and
-   * refreshes `lastActivity` on the way out so a just-finished long operation
-   * does not immediately look idle.
-   */
-  async withSessionBusy<T>(session: BrowserSession, fn: () => Promise<T>): Promise<T> {
-    const id = session.sessionId;
-    this.busySessions.set(id, (this.busySessions.get(id) ?? 0) + 1);
-    try {
-      return await fn();
+      return await work(session);
     } finally {
-      const remaining = (this.busySessions.get(id) ?? 1) - 1;
-      if (remaining > 0) this.busySessions.set(id, remaining);
-      else this.busySessions.delete(id);
-      try {
-        session.updateActivity();
-      } catch {
-        /* session may already be closed — nothing to refresh */
-      }
+      const left = this.holdsOn(session.sessionId) - 1;
+      if (left > 0) this.holds.set(session.sessionId, left);
+      else this.holds.delete(session.sessionId);
+      this.lastUse = Date.now();
+      // Never opened: there is nothing to come back to.
+      if (left <= 0 && !session.opened) await this.remove(session);
+    }
+  }
+
+  /** Run `work` with the signed-in browser, for calls not tied to a notebook. */
+  async withBrowser<T>(work: (context: BrowserContext) => Promise<T>): Promise<T> {
+    await this.structure.run(async () => {
+      this.assertNotExclusive();
+      this.browserHolds++;
+    });
+    try {
+      return await work(await this.browser.getOrCreateContext());
+    } finally {
+      this.browserHolds--;
+      this.lastUse = Date.now();
     }
   }
 
   /**
-   * Close and remove a specific session
+   * Run `work` while no other call uses the browser, for operations that
+   * replace or delete the Chrome profile. Refuses when something is running.
+   * `work` receives a function that closes every session and the browser.
    */
-  async closeSession(sessionId: string): Promise<boolean> {
-    if (!this.sessions.has(sessionId)) {
-      log.warning(`⚠️  Session ${sessionId} not found`);
-      return false;
+  async exclusive<T>(
+    label: string,
+    work: (closeAll: () => Promise<void>) => Promise<T>
+  ): Promise<T> {
+    await this.structure.run(async () => {
+      this.assertNotExclusive();
+      this.assertIdle(`run ${label}`);
+      this.exclusiveOwner = label;
+    });
+    try {
+      return await work(() => this.closeEverything());
+    } finally {
+      this.exclusiveOwner = null;
+    }
+  }
+
+  private assertNotExclusive(): void {
+    if (!this.exclusiveOwner) return;
+    throw new ToolError("BUSY", `\`${this.exclusiveOwner}\` is in progress`, {
+      retryable: true,
+      nextStep: `Wait for \`${this.exclusiveOwner}\` to finish, then retry.`,
+    });
+  }
+
+  private assertIdle(purpose: string): void {
+    const active = this.holds.size + this.browserHolds;
+    if (active === 0) return;
+    const ids = [...this.holds.keys()];
+    throw new ToolError("BUSY", `Cannot ${purpose} while ${active} operation(s) are running`, {
+      retryable: true,
+      nextStep: ids.length
+        ? `Wait for them to finish, or stop them with \`close_session\` (${ids.join(", ")}).`
+        : "Wait for them to finish, then retry.",
+    });
+  }
+
+  /** Switching between a visible and a hidden browser restarts it. */
+  private async applyVisibility(visible: boolean | undefined): Promise<void> {
+    if (this.browser.needsRestartFor(visible)) {
+      const mode = visible ? "visible" : "hidden";
+      this.assertIdle(`switch to a ${mode} browser`);
+      const waiting = [...this.sessions.values()].find((s) => s.pendingQuestion !== null);
+      if (waiting) {
+        throw new ToolError(
+          "BUSY",
+          `Switching to a ${mode} browser would lose the pending answer in session ${waiting.sessionId}`,
+          {
+            retryable: true,
+            nextStep:
+              "Collect it first by repeating its question without `show_browser`, or drop it with " +
+              "`reset_session`.",
+            data: { session_id: waiting.sessionId, pending_question: waiting.pendingQuestion },
+          }
+        );
+      }
+      await this.closeEverything();
+    }
+    // Launch now, while the preference is known. Sessions take what is running.
+    if (visible !== undefined) await this.browser.getOrCreateContext(visible);
+  }
+
+  private async chooseSession(target: SessionTarget): Promise<BrowserSession> {
+    const existing = target.sessionId ? this.sessions.get(target.sessionId) : undefined;
+    const requested = target.notebookUrl ?? existing?.notebookUrl;
+    if (!requested) {
+      throw new ToolError("INVALID_ARGUMENT", "No notebook to work on", {
+        nextStep:
+          "Pass `notebook_id` or `notebook_url`, or make one the default with `select_notebook`. " +
+          "`discover_notebooks` finds the notebooks in the user's account.",
+      });
+    }
+    // Hard allowlist: this browser is signed in to the user's Google account
+    // and must never be pointed at an arbitrary site.
+    const notebook = parseNotebookUrl(requested);
+    if (!notebook) {
+      throw new ToolError("INVALID_ARGUMENT", `Not a NotebookLM notebook URL: "${requested}"`, {
+        nextStep: "Use the form https://notebook.google.com/notebook/<uuid>.",
+      });
     }
 
-    const session = this.sessions.get(sessionId)!;
-    await session.close();
-    this.sessions.delete(sessionId);
+    if (existing) {
+      if (extractNotebookId(existing.notebookUrl) === notebook.notebookId) return existing;
+      if (this.holdsOn(existing.sessionId) > 0) {
+        throw new ToolError("BUSY", `Session ${existing.sessionId} is busy on another notebook`, {
+          retryable: true,
+          nextStep: "Omit `session_id` to work on this notebook in a new session.",
+        });
+      }
+      await this.remove(existing);
+    } else if (!target.sessionId && target.resumeQuestion !== undefined) {
+      const question = normalizeQuestion(target.resumeQuestion);
+      const waiting = [...this.sessions.values()].find(
+        (s) =>
+          s.pendingQuestion === question &&
+          extractNotebookId(s.notebookUrl) === notebook.notebookId &&
+          this.holdsOn(s.sessionId) === 0
+      );
+      if (waiting) return waiting;
+    } else if (!target.sessionId && target.reuseIdle) {
+      const idle = [...this.sessions.values()]
+        .filter((s) => extractNotebookId(s.notebookUrl) === notebook.notebookId)
+        .filter((s) => this.holdsOn(s.sessionId) === 0)
+        .sort((a, b) => b.lastActivity - a.lastActivity)[0];
+      if (idle) return idle;
+    }
 
-    log.success(
-      `✅ Session ${sessionId} closed (${this.sessions.size}/${this.maxSessions} active)`
+    if (this.sessions.size >= CONFIG.maxSessions) await this.evictOne();
+    const session = new BrowserSession(
+      target.sessionId ?? randomBytes(4).toString("hex"),
+      notebook.url,
+      this.browser,
+      this.authManager
     );
+    // Registered before its tab opens, so concurrent calls see it and the
+    // session limit holds.
+    this.sessions.set(session.sessionId, session);
+    log.info(`🆕 Session ${session.sessionId} (${this.sessions.size}/${CONFIG.maxSessions})`);
+    return session;
+  }
+
+  private async evictOne(): Promise<void> {
+    const oldest = [...this.sessions.values()]
+      .filter((s) => this.holdsOn(s.sessionId) === 0)
+      .sort(
+        (a, b) =>
+          // Those with an answer to collect go last.
+          Number(a.pendingQuestion !== null) - Number(b.pendingQuestion !== null) ||
+          a.lastActivity - b.lastActivity
+      )[0];
+    if (!oldest) {
+      throw new ToolError("BUSY", `All ${CONFIG.maxSessions} sessions are in use`, {
+        retryable: true,
+        nextStep: "Wait for one to finish, or close one with `close_session`.",
+      });
+    }
+    log.warning(`🗑️  Session limit reached; closing least recently used ${oldest.sessionId}`);
+    await this.remove(oldest);
+  }
+
+  private holdsOn(sessionId: string): number {
+    return this.holds.get(sessionId) ?? 0;
+  }
+
+  // ------------------------------------------------------------------
+  // Closing
+  // ------------------------------------------------------------------
+
+  private async remove(session: BrowserSession): Promise<void> {
+    if (this.sessions.get(session.sessionId) === session) this.sessions.delete(session.sessionId);
+    this.formerNotebooks.set(session.sessionId, session.notebookUrl);
+    for (const id of this.formerNotebooks.keys()) {
+      if (this.formerNotebooks.size <= MAX_REMEMBERED) break;
+      this.formerNotebooks.delete(id);
+    }
+    await session.close();
+  }
+
+  /** Close one session, stopping whatever runs on it. */
+  async closeSession(sessionId: string): Promise<boolean> {
+    const session = this.sessions.get(sessionId);
+    if (!session) return false;
+    await this.remove(session);
     return true;
   }
 
-  /**
-   * Close all sessions that are using the provided notebook URL
-   */
   async closeSessionsForNotebook(url: string): Promise<number> {
-    let closed = 0;
+    const id = extractNotebookId(url);
+    const matching = [...this.sessions.values()].filter(
+      (s) => extractNotebookId(s.notebookUrl) === id
+    );
+    await Promise.all(matching.map((s) => this.remove(s)));
+    return matching.length;
+  }
 
-    for (const [sessionId, session] of Array.from(this.sessions.entries())) {
-      if (session.notebookUrl === url) {
-        try {
-          await session.close();
-        } catch (error) {
-          log.warning(`  ⚠️  Error closing ${sessionId}: ${error}`);
-        } finally {
-          this.sessions.delete(sessionId);
-          closed++;
+  private async closeEverything(): Promise<void> {
+    await Promise.all([...this.sessions.values()].map((s) => this.remove(s)));
+    await this.browser.closeContext();
+  }
+
+  /** Stop everything, for server shutdown. */
+  async shutdown(): Promise<void> {
+    clearInterval(this.sweeper);
+    await this.closeEverything();
+  }
+
+  /**
+   * Close sessions nobody has used for the timeout, and then the browser
+   * itself, which frees its memory and lets other programs use the profile.
+   */
+  async sweep(): Promise<void> {
+    await this.structure.run(async () => {
+      if (this.exclusiveOwner) return;
+      const cutoff = Date.now() - CONFIG.sessionTimeout * 1000;
+      for (const session of [...this.sessions.values()]) {
+        if (this.holdsOn(session.sessionId) === 0 && session.lastActivity < cutoff) {
+          log.info(`🧹 Session ${session.sessionId} timed out`);
+          await this.remove(session);
         }
       }
-    }
-
-    if (closed > 0) {
-      log.warning(
-        `🧹 Closed ${closed} session(s) using removed notebook (${this.sessions.size}/${this.maxSessions} active)`
-      );
-    }
-
-    return closed;
+      const idle = this.sessions.size === 0 && this.browserHolds === 0 && this.lastUse < cutoff;
+      if (idle && this.browser.isOpen) await this.browser.closeContext();
+    });
   }
 
-  /**
-   * Clean up all inactive sessions
-   */
-  async cleanupInactiveSessions(): Promise<number> {
-    const inactiveSessions: string[] = [];
+  // ------------------------------------------------------------------
+  // Queries
+  // ------------------------------------------------------------------
 
-    for (const [sessionId, session] of this.sessions.entries()) {
-      // `lastActivity` only advances when a session is handed out, so a
-      // long-running operation (a 10-minute audio generation, a mind-map
-      // expansion) looks idle to this sweeper the whole time it runs. Closing
-      // a busy session pulls the page out from under the operation, which
-      // surfaces to the caller as an unexplained "Target closed".
-      if (this.isBusy(sessionId)) {
-        continue;
-      }
-      if (session.isExpired(this.sessionTimeout)) {
-        inactiveSessions.push(sessionId);
-      }
-    }
-
-    if (inactiveSessions.length === 0) {
-      return 0;
-    }
-
-    log.warning(`🧹 Cleaning up ${inactiveSessions.length} inactive sessions...`);
-
-    for (const sessionId of inactiveSessions) {
-      try {
-        const session = this.sessions.get(sessionId)!;
-        const age = (Date.now() - session.createdAt) / 1000;
-        const inactive = (Date.now() - session.lastActivity) / 1000;
-
-        log.warning(
-          `  🗑️  ${sessionId}: age=${age.toFixed(0)}s, inactive=${inactive.toFixed(0)}s, messages=${session.messageCount}`
-        );
-
-        await session.close();
-        this.sessions.delete(sessionId);
-      } catch (error) {
-        log.warning(`  ⚠️  Error cleaning up ${sessionId}: ${error}`);
-      }
-    }
-
-    log.success(
-      `✅ Cleaned up ${inactiveSessions.length} sessions (${this.sessions.size}/${this.maxSessions} active)`
-    );
-    return inactiveSessions.length;
+  /** The notebook a session works on, or worked on before it was closed. */
+  notebookOf(sessionId: string): string | null {
+    return this.sessions.get(sessionId)?.notebookUrl ?? this.formerNotebooks.get(sessionId) ?? null;
   }
 
-  /**
-   * Clean up the oldest session to make space
-   */
-  private async cleanupOldestSession(): Promise<boolean> {
-    if (this.sessions.size === 0) {
-      return false;
-    }
-
-    // Find the oldest session that is not mid-operation. Evicting by creation
-    // time alone force-closed the page of a session that was actively
-    // answering a question — the caller got a "Target closed" error for work
-    // that was proceeding fine.
-    let oldestId: string | null = null;
-    let oldestTime = Infinity;
-
-    for (const [sessionId, session] of this.sessions.entries()) {
-      if (this.isBusy(sessionId)) continue;
-      if (session.createdAt < oldestTime) {
-        oldestTime = session.createdAt;
-        oldestId = sessionId;
-      }
-    }
-
-    if (!oldestId) {
-      log.warning("  ⚠️  Every session is currently busy — nothing can be evicted");
-      return false;
-    }
-
-    const oldestSession = this.sessions.get(oldestId)!;
-    const age = (Date.now() - oldestSession.createdAt) / 1000;
-
-    log.warning(`🗑️  Removing oldest session ${oldestId} (age: ${age.toFixed(0)}s)`);
-
-    await oldestSession.close();
-    this.sessions.delete(oldestId);
-
-    return true;
+  /** Whether a browser of ours is running on the base Chrome profile. */
+  get usesBaseProfile(): boolean {
+    return this.browser.usesBaseProfile;
   }
 
-  /**
-   * Close all sessions (used during shutdown)
-   */
-  async closeAllSessions({ shutdown = false }: { shutdown?: boolean } = {}): Promise<void> {
-    if (this.cleanupInterval) {
-      clearInterval(this.cleanupInterval);
-      this.cleanupInterval = undefined;
-    }
-
-    if (this.sessions.size === 0) {
-      log.warning("🛑 Closing shared context (no active sessions)...");
-      await this.sharedContextManager.closeContext();
-      log.success("✅ All sessions closed");
-      if (!shutdown) this.startIdleSweeper();
-      return;
-    }
-
-    log.warning(`🛑 Closing all ${this.sessions.size} sessions...`);
-
-    for (const sessionId of Array.from(this.sessions.keys())) {
-      try {
-        const session = this.sessions.get(sessionId)!;
-        await session.close();
-        this.sessions.delete(sessionId);
-      } catch (error) {
-        log.warning(`  ⚠️  Error closing ${sessionId}: ${error}`);
-      }
-    }
-
-    // Close the shared context
-    await this.sharedContextManager.closeContext();
-
-    log.success("✅ All sessions closed");
-    if (!shutdown) this.startIdleSweeper();
+  getSession(sessionId: string): BrowserSession | null {
+    return this.sessions.get(sessionId) ?? null;
   }
 
-  /**
-   * Get all sessions info
-   */
   getAllSessionsInfo(): SessionInfo[] {
-    return Array.from(this.sessions.values()).map((session) => session.getInfo());
+    return [...this.sessions.values()].map((s) => s.getInfo());
   }
 
-  /**
-   * Get aggregate stats
-   */
   getStats(): {
     active_sessions: number;
     max_sessions: number;
@@ -449,17 +347,13 @@ export class SessionManager {
     oldest_session_seconds: number;
     total_messages: number;
   } {
-    const sessionsInfo = this.getAllSessionsInfo();
-
-    const totalMessages = sessionsInfo.reduce((sum, info) => sum + info.message_count, 0);
-    const oldestSessionSeconds = Math.max(...sessionsInfo.map((info) => info.age_seconds), 0);
-
+    const infos = this.getAllSessionsInfo();
     return {
-      active_sessions: sessionsInfo.length,
-      max_sessions: this.maxSessions,
-      session_timeout: this.sessionTimeout,
-      oldest_session_seconds: oldestSessionSeconds,
-      total_messages: totalMessages,
+      active_sessions: infos.length,
+      max_sessions: CONFIG.maxSessions,
+      session_timeout: CONFIG.sessionTimeout,
+      oldest_session_seconds: Math.max(0, ...infos.map((i) => i.age_seconds)),
+      total_messages: infos.reduce((sum, i) => sum + i.message_count, 0),
     };
   }
 }

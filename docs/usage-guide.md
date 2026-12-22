@@ -27,7 +27,7 @@ Wire it into your MCP client of choice (see the [README](../README.md#connect-to
 
 Call `setup_auth`. A Chrome window opens. Log in to the Google account that owns the NotebookLM notebooks you want to query.
 
-**The tool call blocks until the login completes**, for up to 10 minutes — it does not return when the window opens, so expect it to stay outstanding while you sign in. Before starting, it closes every live browser session and replaces the stored Chrome profile; it is annotated `destructiveHint: true` for that reason, and a client that gates destructive tools may ask you to approve it first.
+**The tool call blocks until the login completes**, for up to 10 minutes — it does not return when the window opens, so expect it to stay outstanding while you sign in. If you are already signed in, it returns at once. A failed or cancelled attempt leaves an earlier login in place. The tool is annotated `destructiveHint: true`, so your client may ask you to approve it first.
 
 ```json
 { "name": "setup_auth", "arguments": {} }
@@ -104,10 +104,14 @@ Reusing `session_id` keeps NotebookLM's conversational context. The browser sess
 }}
 ```
 
+If an answer takes longer than the wait, the call fails with `ANSWER_PENDING`. Ask the same question again with the same `session_id` to collect it; it is not asked twice.
+
 When the task changes, either:
 
 - Reset the same session: `{ "name": "reset_session", "arguments": { "session_id": "a3f19c2b" } }`
 - Close it: `{ "name": "close_session", "arguments": { "session_id": "a3f19c2b" } }` — and start a new one with no `session_id`.
+
+Several questions sent to one session at once are answered one after the other; questions in different sessions run side by side.
 
 Sessions auto-expire after `SESSION_TIMEOUT` seconds of inactivity (default `900` = 15 min).
 
@@ -263,65 +267,36 @@ Start the server in HTTP mode:
 npx notebooklm-mcp@latest --transport http --port 3000
 ```
 
-### Security — read before binding to anything but localhost
+### Security
 
-**The HTTP transport has no authentication and no `Host`/`Origin` validation.** There is no token, no allow-list, no DNS-rebinding protection. Anything that can open a TCP connection to the port has the full tool set: it can read every notebook in the library, spend the account's daily NotebookLM quota, and call `cleanup_data`.
+Whoever can use the port can use your signed-in Google session through this server.
 
-Bind it to `127.0.0.1` (the default) and leave it there, or put it behind a reverse proxy that authenticates before forwarding. `--host 0.0.0.0` exposes an unauthenticated server on every interface — only do it inside a network you fully control, and preferably not even then.
+- By default it listens on `127.0.0.1` only. It checks the `Host` and `Origin` of every request, so a web page you visit cannot reach it.
+- To listen on another address, set `NOTEBOOKLM_HTTP_TOKEN` to a long random value; without it the server refuses to start. Clients then send `Authorization: Bearer <token>`. The connection itself is not encrypted, so across an untrusted network put it behind an HTTPS proxy.
+- If clients reach it under another name (a proxy, `host.docker.internal`), list that name in `NOTEBOOKLM_ALLOWED_HOSTS`.
+
+```bash
+NOTEBOOKLM_HTTP_TOKEN=<long random value> node dist/index.js --transport http --host 0.0.0.0 --port 3000
+```
 
 ### Routes
 
-The transport serves four routes, not two:
-
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/mcp` | JSON-RPC requests and responses. Creates a session when the body is an `initialize` request; otherwise requires a known `Mcp-Session-Id`. |
-| `GET` | `/mcp` | SSE stream for server→client messages. Requires a known `Mcp-Session-Id`. |
-| `DELETE` | `/mcp` | Terminate a session. Requires a known `Mcp-Session-Id`. |
-| `GET` | `/healthz` | Liveness probe. Returns `{"status":"ok","protocol":"mcp-streamable-http"}` — no version, no auth state. |
+| `POST` | `/mcp` | JSON-RPC requests. Each request stands alone: no initialisation or session header is needed. |
+| `GET` | `/healthz` | Liveness probe, without a token. Returns `{"status":"ok","protocol":"mcp-streamable-http"}`. |
 
-Session routing uses the `Mcp-Session-Id` header, read case-insensitively; a value that arrives as an array resolves to its first entry.
+Requests over 8 MB are refused with `413`. All clients share one browser and one NotebookLM account. A client that disconnects cancels its running call; the answer to a question already sent can still be collected.
 
-Other responses:
-
-- Any path other than `/mcp` or `GET /healthz` → `404` `{"error":"not found","expected":"/mcp"}`.
-- Any other method on `/mcp` → `405` with `Allow: POST, GET, DELETE`.
-- `GET` / `DELETE` `/mcp` with a missing or unknown session id → `404` `{"error":"unknown session"}`.
-- A non-`initialize` `POST /mcp` with no usable session → `400`, telling you to pass `Mcp-Session-Id` or send `initialize`.
-- A malformed JSON body, or any unhandled error → `500` `{"error":"internal server error"}`.
-
-Each session gets its **own** MCP `Server` instance. The SDK binds a `Server` to exactly one transport, so re-using one made the second concurrent client fail with "already connected" and receive a 500 — the multi-session support the transport advertised did not actually exist. All real state (browser context, browser sessions, the notebook library) stays shared across sessions.
-
-Limits worth knowing: sessions live only in process memory, so restarting the server invalidates all of them; there is no request size limit, no rate limiting, and no per-session isolation of the underlying Chrome — two HTTP clients share one browser and one NotebookLM account.
-
-### 1. Initialize a session
+### Ask a question
 
 ```bash
-curl -i -X POST http://localhost:3000/mcp \
+curl -N -X POST http://localhost:3000/mcp \
   -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
   -d '{
     "jsonrpc": "2.0",
     "id": 1,
-    "method": "initialize",
-    "params": {
-      "protocolVersion": "2025-03-26",
-      "capabilities": {},
-      "clientInfo": { "name": "curl", "version": "0.0.1" }
-    }
-  }'
-```
-
-Capture the `Mcp-Session-Id` response header. Pass it as a request header on every subsequent call.
-
-### 2. Ask a question
-
-```bash
-curl -X POST http://localhost:3000/mcp \
-  -H 'Content-Type: application/json' \
-  -H 'Mcp-Session-Id: <session-id-from-step-1>' \
-  -d '{
-    "jsonrpc": "2.0",
-    "id": 2,
     "method": "tools/call",
     "params": {
       "name": "ask_question",
@@ -333,7 +308,7 @@ curl -X POST http://localhost:3000/mcp \
   }'
 ```
 
-The response is the standard MCP `tools/call` envelope. The actual tool output lives under `result.content[0].text` as a JSON string.
+Add `-H "Authorization: Bearer <token>"` when a token is set. The tool's output is a JSON string in `result.content[0].text`.
 
 ### Liveness probe
 
@@ -341,9 +316,3 @@ The response is the standard MCP `tools/call` envelope. The actual tool output l
 curl http://localhost:3000/healthz
 # {"status":"ok","protocol":"mcp-streamable-http"}
 ```
-
-### Notes
-
-- The default bind address is `127.0.0.1`. There is no authentication — see [Security](#security--read-before-binding-to-anything-but-localhost) above before changing it.
-- Sessions are kept in process memory; restarting the server invalidates all sessions.
-- For n8n, Zapier, and similar HTTP-only callers, an "HTTP Request" node configured with a per-execution session-id store is enough — initialize once at workflow start, reuse the session for the rest of the run, and let the `DELETE /mcp` route close it cleanly at the end.

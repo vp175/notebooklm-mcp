@@ -1,14 +1,7 @@
 /**
  * Audio Overview strategy, registered into the Studio-output engine
- * (studio-outputs.ts). Public functions below are thin wrappers kept for
- * backward compatibility with existing callers (browser-session.ts,
- * handlers.ts) — the actual trigger/poll/download logic now lives in the
- * shared engine, with this file supplying only Audio's own selectors and
- * DOM interactions.
- *
- * The shared result/option types (`StudioOutputStatus`,
- * `StudioGenerateOptions`, `StudioGenerationResult`, `StudioDownloadResult`)
- * live in `studio-outputs.ts`; this file imports them from there.
+ * (studio-outputs.ts), which owns the trigger/poll/download logic. This file
+ * supplies only Audio's own selectors and DOM interactions.
  *
  * CORRECTED 2026-08-23 (live-verified against the current Gemini Notebook
  * UI, real account): the 2026-05 "one click, no dialog" claim below is
@@ -72,21 +65,8 @@
  * in-flight record (see `detectInProgress` in studio-outputs.ts).
  */
 
-import type { Page } from "patchright";
 import { Selectors } from "./selectors.js";
-import {
-  registerStudioStrategy,
-  generateStudioOutput,
-  getStudioOutputStatus,
-  downloadStudioOutput,
-  dialogTrigger,
-  singleMenuItemDownload,
-} from "./studio-outputs.js";
-import type {
-  StudioGenerateOptions,
-  StudioGenerationResult,
-  StudioDownloadResult,
-} from "./studio-outputs.js";
+import { registerStudioStrategy, dialogTrigger, singleMenuItemDownload } from "./studio-outputs.js";
 
 /**
  * Detect a generation-in-progress tile. NotebookLM renders a tile with a
@@ -149,21 +129,3 @@ registerStudioStrategy("audio", {
     "notebooklm-audio.wav"
   ),
 });
-
-export async function generateAudioOverview(
-  page: Page,
-  options: StudioGenerateOptions = {}
-): Promise<StudioGenerationResult> {
-  return generateStudioOutput(page, "audio", options);
-}
-
-export async function getAudioStatusOnPage(page: Page): Promise<StudioGenerationResult> {
-  return getStudioOutputStatus(page, "audio");
-}
-
-export async function downloadAudioOverview(
-  page: Page,
-  destinationDir: string
-): Promise<StudioDownloadResult> {
-  return downloadStudioOutput(page, "audio", destinationDir);
-}

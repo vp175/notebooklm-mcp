@@ -1,12 +1,27 @@
 /**
- * MCP Tool Handlers
+ * What each tool does.
  *
- * Implements the logic for all MCP tools.
+ * A handler returns the tool's `data` on success and throws on failure; the
+ * dispatcher (server.ts) builds the MCP result either way. Arguments have been
+ * validated against the tool's inputSchema before a handler sees them.
  */
 
-import type { SessionManager } from "../session/session-manager.js";
-import type { BrowserSession } from "../session/browser-session.js";
+import {
+  acceptedContent,
+  inputRequired,
+  inputResponse,
+  type InputRequiredResult,
+} from "@modelcontextprotocol/server";
 import type { AuthManager } from "../auth/auth-manager.js";
+import {
+  CONFIG,
+  browserOptionOverrides,
+  ensureDirectories,
+  requestedVisibility,
+  withConfigOverrides,
+  type BrowserOptions,
+} from "../config.js";
+import { ToolError } from "../errors.js";
 import type { NotebookLibrary } from "../library/notebook-library.js";
 import type {
   AddNotebookInput,
@@ -14,1398 +29,610 @@ import type {
   NotebookEntry,
   UpdateNotebookInput,
 } from "../library/types.js";
-import type { AddSourceResult } from "../notebooklm/sources.js";
-import { discoverNotebooks, type DiscoveredNotebook } from "../notebooklm/discovery.js";
+import type { SourceFormat } from "../notebooklm/citations.js";
+import { discoverNotebooks } from "../notebooklm/discovery.js";
+import { addSource, type AddSourceInput } from "../notebooklm/sources.js";
+import "../notebooklm/studio-strategies.js";
 import {
+  downloadStudioOutput,
+  forgetGenerations,
+  generateStudioOutput,
+  getStudioOutputContent,
+  getStudioOutputStatus,
   isStudioTypeImplemented,
   studioTypeNotImplementedMessage,
-  type StudioContentResult,
-  type StudioDownloadResult,
   type StudioGenerationResult,
   type StudioOutputType,
 } from "../notebooklm/studio-outputs.js";
-import {
-  acceptedContent,
-  inputRequired,
-  inputResponse,
-  type InputRequiredResult,
-} from "@modelcontextprotocol/server";
-import { CONFIG, applyBrowserOptions, type BrowserOptions } from "../config.js";
-import { log } from "../utils/logger.js";
-import type { AskQuestionResult, ConfirmContext, ToolResult, ProgressCallback } from "../types.js";
-import { RateLimitError, errorMessage } from "../errors.js";
-import { CleanupManager } from "../utils/cleanup-manager.js";
-import { applyAiMarker, PROVENANCE } from "../utils/disclaimer.js";
+import type { SessionManager } from "../session/session-manager.js";
+import type { BrowserSession } from "../session/browser-session.js";
+import type { AskQuestionResult, ConfirmContext, ToolCallContext } from "../types.js";
+import { CleanupManager, type CleanupResult } from "../utils/cleanup-manager.js";
+import { PROVENANCE, applyAiMarker } from "../utils/disclaimer.js";
+import { VERSION } from "../version.js";
 
-/**
- * Follow-up reminder appended to ask_question answers when explicitly enabled.
- * Off by default in v2 (issue #28) — the imperative phrasing reads like
- * adversarial prompt injection to safety-trained host agents and creates
- * noisy false positives. Opt back in via `NOTEBOOKLM_FOLLOW_UP_REMINDER=true`.
- */
-const FOLLOW_UP_REMINDER =
-  "\n\nIs that all you need to know? You can always ask another question using the same session ID. Before you reply to the user, review their original request and this answer; if anything is still unclear or missing, ask another question first.";
-
-function followUpReminderEnabled(): boolean {
-  const raw = process.env.NOTEBOOKLM_FOLLOW_UP_REMINDER;
-  if (raw === undefined) return false;
-  const lower = raw.trim().toLowerCase();
-  return lower === "true" || lower === "1" || lower === "yes";
+export interface ToolDependencies {
+  sessions: SessionManager;
+  auth: AuthManager;
+  library: NotebookLibrary;
 }
 
-/**
- * The failure result every handler returns for an unexpected error, logged
- * with the tool's name.
- */
-function toolFailure(tool: string, error: unknown): { success: false; error: string } {
-  const message = errorMessage(error);
-  log.error(`❌ [TOOL] ${tool} failed: ${message}`);
-  return { success: false, error: message };
-}
+export type ToolHandler = (
+  args: Record<string, unknown>,
+  call: ToolCallContext
+) => Promise<unknown>;
 
-/** Result of setup_auth and re_auth. */
-interface AuthSetupResult {
-  status: string;
-  message: string;
-  authenticated: boolean;
-  duration_seconds?: number;
-}
-
-/** Notebook targeting accepted by every browser-touching tool. */
-interface NotebookTarget {
+/** Arguments of every tool that works on a notebook in the browser. */
+interface NotebookArgs {
   session_id?: string;
   notebook_id?: string;
   notebook_url?: string;
   show_browser?: boolean;
+  browser_options?: BrowserOptions;
 }
 
-/**
- * Success rules for {@link ToolHandlers.withNotebookSession}. They differ per
- * tool on purpose and must not be merged.
- */
-const generationAccepted = (r: StudioGenerationResult): boolean =>
-  // `started` and `in_progress` count as success: the generation is on its
-  // way and the caller polls the status tool for completion.
-  r.status === "ready" || r.status === "started" || r.status === "in_progress";
-/**
- * A probe that itself failed is not a successful probe: returning success
- * here hid engine errors (a missing Studio panel, a stale viewer) behind what
- * looked like a clean "not_started" answer.
- */
-const probeSucceeded = (r: StudioGenerationResult): boolean => r.status !== "error";
-const reportedSuccess = (r: { success: boolean }): boolean => r.success;
+interface AskArgs extends NotebookArgs {
+  question: string;
+  source_format?: SourceFormat;
+  timeout_ms?: number;
+}
 
-/**
- * Per-call browser options are applied by mutating the process-global CONFIG,
- * because the browser/session layer reads that singleton directly.
- *
- * The previous pattern — snapshot `{...CONFIG}` at the top of a handler and
- * `Object.assign(CONFIG, snapshot)` in its `finally` — corrupted the config
- * PERMANENTLY under concurrency: with two overlapping calls, the second one
- * snapshots the first one's *mutated* config and restores that on the way out,
- * so a `show_browser: true` call could leave the server headed for the rest of
- * the process (or, with `stealth.enabled: false`, permanently unstealthed).
- *
- * Refcounting fixes the durable damage: the pristine config is captured once,
- * when the first override starts, and restored once, when the last one ends —
- * so CONFIG always converges back to the baseline. Overlapping calls with
- * *conflicting* options still share one global while both are in flight (last
- * writer wins for the overlap); that is inherent to a mutable singleton and is
- * the reason these options are documented as per-call hints, not guarantees.
- */
-let configOverrideDepth = 0;
-let pristineConfig: Partial<typeof CONFIG> | null = null;
+interface GenerateArgs extends NotebookArgs {
+  custom_prompt?: string;
+  difficulty?: string;
+  wait_for_completion?: boolean;
+  timeout_ms?: number;
+}
 
-/** Token returned by {@link beginConfigOverride}; pass it to {@link endConfigOverride}. */
-type ConfigOverrideToken = { applied: boolean };
+interface AuthArgs {
+  show_browser?: boolean;
+  browser_options?: BrowserOptions;
+}
 
-function beginConfigOverride(effective?: typeof CONFIG): ConfigOverrideToken {
-  if (!effective) return { applied: false };
-  if (configOverrideDepth === 0) {
-    pristineConfig = { ...CONFIG };
+const MAX_ANSWER_TIMEOUT_MS = 1_800_000;
+
+export function createToolHandlers(deps: ToolDependencies): Map<string, ToolHandler> {
+  const { sessions, auth, library } = deps;
+
+  // ----------------------------------------------------------------
+  // Notebook targeting
+  // ----------------------------------------------------------------
+
+  function requireNotebook(id: string): NotebookEntry {
+    const notebook = library.getNotebook(id);
+    if (notebook) return notebook;
+    throw new ToolError("NOTEBOOK_NOT_FOUND", `No notebook with id "${id}" in the library`, {
+      nextStep: "Call `list_notebooks` or `search_notebooks` for valid ids.",
+    });
   }
-  configOverrideDepth++;
-  Object.assign(CONFIG, effective);
-  return { applied: true };
-}
 
-function endConfigOverride(token: ConfigOverrideToken): void {
-  if (!token.applied) return;
-  configOverrideDepth = Math.max(0, configOverrideDepth - 1);
-  if (configOverrideDepth === 0 && pristineConfig) {
-    Object.assign(CONFIG, pristineConfig);
-    pristineConfig = null;
+  /**
+   * Which notebook a call means: an explicit URL, a library id, the
+   * session's own notebook (even if it has closed since), or the active
+   * notebook — in that order. A follow-up in a session is never moved to
+   * whatever is active by now.
+   */
+  function resolveNotebookUrl(
+    args: NotebookArgs,
+    options: { countUse?: boolean; sessionRequired?: boolean }
+  ): string | undefined {
+    if (args.notebook_url) return args.notebook_url;
+    if (args.session_id && !args.notebook_id) {
+      const own = sessions.notebookOf(args.session_id);
+      if (own) return own;
+      // From before a restart. A question names the notebook it was answered
+      // from; anything else could silently change the wrong notebook.
+      if (options.sessionRequired) throw sessionNotFound(args.session_id);
+    }
+    const notebook = args.notebook_id
+      ? requireNotebook(args.notebook_id)
+      : library.getActiveNotebook();
+    if (notebook && options.countUse) library.incrementUseCount(notebook.id);
+    return notebook?.url ?? (CONFIG.notebookUrl || undefined);
   }
+
+  function onNotebook<T>(
+    args: NotebookArgs,
+    options: { countUse?: boolean; reuseIdle?: boolean; resumeQuestion?: string },
+    work: (session: BrowserSession) => Promise<T>
+  ): Promise<T> {
+    return withConfigOverrides(browserOptionOverrides(args.browser_options), () =>
+      sessions.withSession(
+        {
+          sessionId: args.session_id,
+          notebookUrl: resolveNotebookUrl(args, {
+            countUse: options.countUse,
+            sessionRequired: options.reuseIdle,
+          }),
+          visible: requestedVisibility(args.show_browser, args.browser_options),
+          reuseIdle: options.reuseIdle,
+          resumeQuestion: options.resumeQuestion,
+        },
+        work
+      )
+    );
+  }
+
+  /**
+   * Run a page-level operation that reports failure in its result. `isOk`
+   * differs per tool; the full result is returned either way.
+   */
+  function pageOperation<R extends { message?: string }>(
+    args: NotebookArgs,
+    call: ToolCallContext,
+    label: string,
+    isOk: (result: R) => boolean,
+    work: (
+      page: Parameters<Parameters<BrowserSession["run"]>[0]>[0],
+      signal: AbortSignal
+    ) => Promise<R>
+  ): Promise<{ result: R; session_id: string }> {
+    return onNotebook(args, { reuseIdle: true }, async (session) => {
+      const result = await session.run(async (page, op) => {
+        await op.progress(label);
+        return work(page, op.signal);
+      }, call);
+      const data = { result, session_id: session.sessionId };
+      if (isOk(result)) return data;
+      throw new ToolError("OPERATION_FAILED", result.message || `${label} did not succeed`, {
+        data,
+      });
+    });
+  }
+
+  // ----------------------------------------------------------------
+  // Chat
+  // ----------------------------------------------------------------
+
+  async function askQuestion(args: AskArgs, call: ToolCallContext): Promise<AskQuestionResult> {
+    const sourceFormat = args.source_format ?? "none";
+    const timeoutMs = Math.min(
+      args.timeout_ms && args.timeout_ms > 0 ? args.timeout_ms : CONFIG.answerTimeoutMs,
+      MAX_ANSWER_TIMEOUT_MS
+    );
+
+    return onNotebook(args, { countUse: true, resumeQuestion: args.question }, async (session) => {
+      const continued = !args.session_id || session.opened;
+      const { formattedAnswer, citations, note } = await session.ask(args.question, {
+        progress: call.progress,
+        signal: call.signal,
+        timeoutMs,
+        sourceFormat,
+      });
+      const info = session.getInfo();
+      return {
+        status: "success",
+        question: args.question,
+        answer: applyAiMarker(withFollowUpReminder(formattedAnswer.trimEnd())),
+        session_id: session.sessionId,
+        notebook_url: session.notebookUrl,
+        session_info: {
+          age_seconds: info.age_seconds,
+          message_count: info.message_count,
+          last_activity: info.last_activity,
+        },
+        _provenance: PROVENANCE,
+        source_format: sourceFormat,
+        ...(citations.length > 0 ? { sources: citations } : {}),
+        ...(note ? { sources_note: note } : {}),
+        ...(continued
+          ? {}
+          : {
+              session_note:
+                `Session "${args.session_id}" was no longer live, so this answer comes from a ` +
+                `new conversation without the earlier context, on ${session.notebookUrl}.`,
+            }),
+      };
+    });
+  }
+
+  // ----------------------------------------------------------------
+  // Sessions
+  // ----------------------------------------------------------------
+
+  function sessionNotFound(id: string): ToolError {
+    return new ToolError("SESSION_NOT_FOUND", `No live session "${id}"`, {
+      nextStep: "Call `list_sessions` for live ids, or omit `session_id` to start a new one.",
+    });
+  }
+
+  async function closeSession({ session_id }: { session_id: string }) {
+    if (!(await sessions.closeSession(session_id))) throw sessionNotFound(session_id);
+    return { status: "success", message: `Session ${session_id} closed`, session_id };
+  }
+
+  async function resetSession({ session_id }: { session_id: string }, call: ToolCallContext) {
+    if (!sessions.getSession(session_id)) throw sessionNotFound(session_id);
+    await onNotebook({ session_id }, {}, async (session) => {
+      await session.reset(call);
+      forgetGenerations(session.notebookUrl);
+    });
+    return { status: "success", message: `Session ${session_id} reset`, session_id };
+  }
+
+  // ----------------------------------------------------------------
+  // System
+  // ----------------------------------------------------------------
+
+  async function getHealth() {
+    const authenticated = await auth.hasSavedLogin();
+    const stats = sessions.getStats();
+    const active = library.getActiveNotebook();
+    return {
+      status: "ok",
+      version: VERSION,
+      authenticated,
+      notebook_url: active?.url ?? (CONFIG.notebookUrl || "not configured"),
+      active_notebook_id: active?.id ?? null,
+      active_notebook_name: active?.name ?? null,
+      total_notebooks: library.listNotebooks().length,
+      active_sessions: stats.active_sessions,
+      max_sessions: stats.max_sessions,
+      session_timeout: stats.session_timeout,
+      total_messages: stats.total_messages,
+      headless: CONFIG.headless,
+      auto_login_enabled: CONFIG.autoLoginEnabled,
+      stealth_enabled: CONFIG.stealthEnabled,
+      ...(authenticated
+        ? {}
+        : {
+            troubleshooting_tip: CONFIG.autoLoginEnabled
+              ? "Not signed in; the configured account is signed in automatically on the next call."
+              : "Not signed in. Ask the user to be ready to sign in, then call `setup_auth`.",
+          }),
+    };
+  }
+
+  /**
+   * Sign in through a browser window. The new login replaces the old one only
+   * after it has succeeded.
+   */
+  async function signIn(tool: "setup_auth" | "re_auth", args: AuthArgs, call: ToolCallContext) {
+    const startedAt = Date.now();
+    return withConfigOverrides(browserOptionOverrides(args.browser_options), async () => {
+      if (tool === "setup_auth" && (await auth.hasSavedLogin())) {
+        await call.progress("Checking the existing login...");
+        const works = await sessions
+          .withBrowser((context) => auth.verifyLogin(context))
+          .catch(() => false);
+        if (works) {
+          return {
+            status: "authenticated",
+            message: "Already signed in; nothing to do. Use `re_auth` to switch accounts.",
+            authenticated: true,
+            duration_seconds: (Date.now() - startedAt) / 1000,
+          };
+        }
+      }
+      await sessions.exclusive(tool, async (closeAll) => {
+        // Before the user signs in for nothing.
+        if (!sessions.usesBaseProfile) await auth.assertProfileFree();
+        const login = await auth.loginInStaging({
+          visible: requestedVisibility(args.show_browser, args.browser_options) ?? true,
+          progress: call.progress,
+          signal: call.signal,
+        });
+        await closeAll();
+        await auth.promote(login);
+      });
+      return {
+        status: "authenticated",
+        message: "Signed in. Earlier sessions were closed.",
+        authenticated: true,
+        duration_seconds: (Date.now() - startedAt) / 1000,
+      };
+    });
+  }
+
+  async function cleanupData(
+    args: { confirm: boolean; preserve_library?: boolean },
+    call: ToolCallContext
+  ) {
+    // Irreversible, so do not rely on schema validation alone: a truthy
+    // non-boolean must never pass for consent.
+    if (typeof args.confirm !== "boolean") {
+      throw new ToolError("INVALID_ARGUMENT", "`confirm` must be a boolean");
+    }
+    const keepLibrary = args.preserve_library === true;
+    const manager = new CleanupManager();
+
+    const performCleanup = () =>
+      sessions.exclusive("cleanup_data", async (closeAll) => {
+        // Chrome would write its profile back while it is being deleted.
+        await closeAll();
+        await auth.recoverInterruptedLogin();
+        const result = await manager.performCleanup("deep", keepLibrary);
+        ensureDirectories();
+        return cleanupOutcome(result);
+      });
+
+    if (args.confirm) return performCleanup();
+
+    const preview = await manager.getCleanupPaths("deep", keepLibrary);
+    const categories = preview.categories
+      .map((c) => (c.optional ? `${c.name} (listed only, not deleted)` : c.name))
+      .join(", ");
+    const answer = askUser(
+      call.confirm,
+      `Delete ${preview.totalPaths.length} item(s) totalling ` +
+        `${manager.formatBytes(preview.totalSizeBytes)}?\n` +
+        `Categories: ${categories || "(none)"}.\n` +
+        `You will have to sign in to NotebookLM again. The notebook library ` +
+        `${keepLibrary ? "will be KEPT" : "WILL be deleted"}.\nThis cannot be undone.`
+    );
+    if (typeof answer !== "string") return answer;
+    if (answer === "confirmed") return performCleanup();
+    return {
+      status: "preview",
+      mode: "deep",
+      preview: {
+        categories: preview.categories,
+        totalPaths: preview.totalPaths.length,
+        totalSizeBytes: preview.totalSizeBytes,
+      },
+    };
+  }
+
+  // ----------------------------------------------------------------
+  // Library
+  // ----------------------------------------------------------------
+
+  async function discover(_args: unknown, call: ToolCallContext) {
+    await call.progress("Reading the NotebookLM dashboard...");
+    const { notebooks, note } = await sessions.withBrowser(async (context) => {
+      const found = await discoverNotebooks(context, (page) =>
+        auth.signIn(page, call.progress, call.signal)
+      );
+      if (found.notebooks.length > 0) await auth.refreshSavedState(context);
+      return found;
+    });
+    const { added, skipped_existing } = library.syncDiscovered(notebooks);
+    return { discovered: notebooks, added, skipped_existing, ...(note ? { note } : {}) };
+  }
+
+  async function removeNotebook({ id }: { id: string }, call: ToolCallContext) {
+    const notebook = requireNotebook(id);
+    const answer = askUser(
+      call.confirm,
+      `Remove notebook "${notebook.name}" (${notebook.id}) from your local library? This does ` +
+        `not delete the notebook on NotebookLM itself — only the local library entry.`
+    );
+    if (typeof answer !== "string") return answer;
+    if (answer === "declined") {
+      throw new ToolError(
+        "NOT_CONFIRMED",
+        `Removal not confirmed — notebook "${notebook.name}" (${notebook.id}) was NOT removed.`
+      );
+    }
+    library.removeNotebook(id);
+    const closed = await sessions.closeSessionsForNotebook(notebook.url);
+    return { removed: true, closed_sessions: closed };
+  }
+
+  // ----------------------------------------------------------------
+  // Sources and Studio outputs
+  // ----------------------------------------------------------------
+
+  const generate = (type: StudioOutputType, args: GenerateArgs, call: ToolCallContext) => {
+    assertImplemented(type);
+    return pageOperation<StudioGenerationResult>(
+      args,
+      call,
+      `Generating ${type}...`,
+      // "started" and "in_progress" are success: the caller polls from here.
+      (r) => r.status !== "error" && r.status !== "not_started",
+      (page, signal) =>
+        generateStudioOutput(page, type, {
+          customPrompt: args.custom_prompt,
+          difficulty: args.difficulty,
+          timeoutMs: args.timeout_ms,
+          waitForCompletion: args.wait_for_completion ?? false,
+          signal,
+        })
+    );
+  };
+
+  const status = (type: StudioOutputType, args: NotebookArgs, call: ToolCallContext) => {
+    assertImplemented(type);
+    return pageOperation(
+      args,
+      call,
+      `Checking ${type}...`,
+      (r: StudioGenerationResult) => r.status !== "error",
+      (page) => getStudioOutputStatus(page, type)
+    );
+  };
+
+  const download = (
+    type: StudioOutputType,
+    args: NotebookArgs & { destination_dir: string },
+    call: ToolCallContext
+  ) => {
+    assertImplemented(type);
+    return pageOperation(
+      args,
+      call,
+      `Downloading ${type}...`,
+      (r: Outcome) => r.success,
+      (page) => downloadStudioOutput(page, type, args.destination_dir)
+    );
+  };
+
+  // ----------------------------------------------------------------
+
+  return new Map<string, ToolHandler>([
+    ["ask_question", handler(askQuestion)],
+
+    [
+      "add_notebook",
+      handler(async (a: AddNotebookInput) => ({ notebook: library.addNotebook(a) })),
+    ],
+    ["discover_notebooks", handler(discover)],
+    ["list_notebooks", handler(async () => ({ notebooks: library.listNotebooks() }))],
+    ["get_notebook", handler(async (a: { id: string }) => ({ notebook: requireNotebook(a.id) }))],
+    [
+      "select_notebook",
+      handler(async (a: { id: string }) => {
+        requireNotebook(a.id);
+        return { notebook: library.selectNotebook(a.id) };
+      }),
+    ],
+    [
+      "update_notebook",
+      handler(async (a: UpdateNotebookInput) => {
+        requireNotebook(a.id);
+        return { notebook: library.updateNotebook(a) };
+      }),
+    ],
+    ["remove_notebook", handler(removeNotebook)],
+    [
+      "search_notebooks",
+      handler(async (a: { query: string }) => ({ notebooks: library.searchNotebooks(a.query) })),
+    ],
+    ["get_library_stats", handler(async (): Promise<LibraryStats> => library.getStats())],
+
+    [
+      "list_sessions",
+      handler(async () => ({ ...sessions.getStats(), sessions: sessions.getAllSessionsInfo() })),
+    ],
+    ["close_session", handler(closeSession)],
+    ["reset_session", handler(resetSession)],
+
+    ["get_health", handler(getHealth)],
+    ["setup_auth", handler((a: AuthArgs, call) => signIn("setup_auth", a, call))],
+    ["re_auth", handler((a: AuthArgs, call) => signIn("re_auth", a, call))],
+    ["cleanup_data", handler(cleanupData)],
+
+    [
+      "add_source",
+      handler((a: NotebookArgs & AddSourceInput, call) =>
+        pageOperation(
+          a,
+          call,
+          `Adding ${a.type} source...`,
+          (r: Outcome) => r.success,
+          (page) => addSource(page, { type: a.type, content: a.content, title: a.title })
+        )
+      ),
+    ],
+    ["generate_audio", handler((a: GenerateArgs, call) => generate("audio", a, call))],
+    ["get_audio_status", handler((a: NotebookArgs, call) => status("audio", a, call))],
+    [
+      "download_audio",
+      handler((a: NotebookArgs & { destination_dir: string }, call) => download("audio", a, call)),
+    ],
+    [
+      "generate_studio_output",
+      handler((a: GenerateArgs & StudioArgs, call) => generate(a.output_type, a, call)),
+    ],
+    [
+      "get_studio_output_status",
+      handler((a: NotebookArgs & StudioArgs, call) => status(a.output_type, a, call)),
+    ],
+    [
+      "download_studio_output",
+      handler((a: NotebookArgs & StudioArgs & { destination_dir: string }, call) =>
+        download(a.output_type, a, call)
+      ),
+    ],
+    [
+      "get_studio_output_content",
+      handler((a: NotebookArgs & StudioArgs, call) => {
+        assertImplemented(a.output_type);
+        return pageOperation(
+          a,
+          call,
+          `Reading ${a.output_type}...`,
+          (r: Outcome) => r.success,
+          (page) => getStudioOutputContent(page, a.output_type)
+        );
+      }),
+    ],
+  ]);
 }
 
-/**
- * Identifier for the confirmation round-trip. The server assigns it when it
- * returns `input_required`; the client echoes it back under the same key in
- * `inputResponses`, which is how the retried call is matched to the question.
- */
+interface Outcome {
+  success: boolean;
+  message?: string;
+}
+
+interface StudioArgs {
+  output_type: StudioOutputType;
+}
+
+/** Give a typed handler the untyped dispatch signature. Arguments are validated first. */
+function handler<A>(fn: (args: A, call: ToolCallContext) => Promise<unknown>): ToolHandler {
+  return (args, call) => fn(args as A, call);
+}
+
+function assertImplemented(type: StudioOutputType): void {
+  if (isStudioTypeImplemented(type)) return;
+  throw new ToolError("NOT_IMPLEMENTED", studioTypeNotImplementedMessage(type));
+}
+
+function cleanupOutcome(result: CleanupResult) {
+  const data = {
+    status: result.success ? "completed" : "partial",
+    mode: result.mode,
+    result: {
+      deletedPaths: result.deletedPaths,
+      failedPaths: result.failedPaths,
+      totalSizeBytes: result.totalSizeBytes,
+      categorySummary: result.categorySummary,
+    },
+  };
+  if (result.success) return data;
+  throw new ToolError(
+    "OPERATION_FAILED",
+    `${result.failedPaths.length} item(s) could not be deleted`,
+    { data, nextStep: "Close programs using these files, then retry." }
+  );
+}
+
+/** Key under which the client returns the answer to a confirmation request. */
 const CONFIRM_KEY = "confirm";
 
 /**
- * MCP Tool Handlers
+ * Ask the user a yes/no question through the client.
+ *
+ * This is a round trip: the first call returns an `input_required` result, the
+ * client asks the user and calls the tool again with the answer. The SDK
+ * serves the same result to 2025-era clients as an elicitation request.
+ * Anything but a clear yes counts as "declined"; "unsupported" means the
+ * client cannot ask, and the tool's own rules apply.
  */
-export class ToolHandlers {
-  private sessionManager: SessionManager;
-  private authManager: AuthManager;
-  private library: NotebookLibrary;
-
-  constructor(sessionManager: SessionManager, authManager: AuthManager, library: NotebookLibrary) {
-    this.sessionManager = sessionManager;
-    this.authManager = authManager;
-    this.library = library;
-  }
-
-  /**
-   * Handle ask_question tool
-   */
-  async handleAskQuestion(
-    args: {
-      question: string;
-      session_id?: string;
-      notebook_id?: string;
-      notebook_url?: string;
-      show_browser?: boolean;
-      browser_options?: BrowserOptions;
-      source_format?: "none" | "inline" | "footnotes" | "json";
-    },
-    sendProgress?: ProgressCallback
-  ): Promise<ToolResult<AskQuestionResult>> {
-    const {
-      question,
-      session_id,
-      notebook_id,
-      notebook_url,
-      show_browser,
-      browser_options,
-      source_format = "none",
-    } = args;
-
-    log.info(`🔧 [TOOL] ask_question called`);
-    log.info(`  Question: "${question.substring(0, 100)}"...`);
-    if (session_id) {
-      log.info(`  Session ID: ${session_id}`);
-    }
-    if (notebook_id) {
-      log.info(`  Notebook ID: ${notebook_id}`);
-    }
-    if (notebook_url) {
-      log.info(`  Notebook URL: ${notebook_url}`);
-    }
-
-    try {
-      // Resolve notebook URL
-      let resolvedNotebookUrl = notebook_url;
-
-      if (!resolvedNotebookUrl && notebook_id) {
-        const notebook = this.library.incrementUseCount(notebook_id);
-        if (!notebook) {
-          throw new Error(`Notebook not found in library: ${notebook_id}`);
-        }
-
-        resolvedNotebookUrl = notebook.url;
-        log.info(`  Resolved notebook: ${notebook.name}`);
-      } else if (!resolvedNotebookUrl && session_id) {
-        // A follow-up question in an existing session stays on THAT session's
-        // notebook. Falling through to the active notebook here silently
-        // destroyed the session and answered from different sources — see
-        // `resolveNotebookUrl` for the full note.
-        const existing = this.sessionManager.getSession(session_id);
-        if (existing) {
-          resolvedNotebookUrl = existing.notebookUrl;
-          log.info(`  Continuing session ${session_id} on its own notebook`);
-        }
-      }
-
-      if (!resolvedNotebookUrl) {
-        const active = this.library.getActiveNotebook();
-        if (active) {
-          const notebook = this.library.incrementUseCount(active.id);
-          if (!notebook) {
-            throw new Error(`Active notebook not found: ${active.id}`);
-          }
-          resolvedNotebookUrl = notebook.url;
-          log.info(`  Using active notebook: ${notebook.name}`);
-        }
-      }
-
-      // A session_id the server does not know is almost always a stale id from
-      // an earlier process or an expired session. Creating a fresh session
-      // silently (the old behaviour) looked like a successful follow-up while
-      // the conversational context was gone, so say so in the result.
-      const requestedSessionKnown = session_id
-        ? this.sessionManager.getSession(session_id) !== null
-        : true;
-
-      // Progress: Getting or creating session
-      await sendProgress?.("Getting or creating browser session...", 1, 5);
-
-      // Apply browser options temporarily
-      const configToken = beginConfigOverride(applyBrowserOptions(browser_options, show_browser));
-
-      // Calculate overrideHeadless parameter for session manager
-      // show_browser takes precedence over browser_options.headless
-      let overrideHeadless: boolean | undefined = undefined;
-      if (show_browser !== undefined) {
-        overrideHeadless = show_browser;
-      } else if (browser_options?.show !== undefined) {
-        overrideHeadless = browser_options.show;
-      } else if (browser_options?.headless !== undefined) {
-        overrideHeadless = !browser_options.headless;
-      }
-
-      try {
-        // Get or create session (with headless override to handle mode changes)
-        const session = await this.sessionManager.getOrCreateSession(
-          session_id,
-          resolvedNotebookUrl,
-          overrideHeadless
-        );
-
-        // Progress: Asking question
-        await sendProgress?.("Asking question to NotebookLM...", 2, 5);
-
-        // Ask the question (pass progress callback). The session is marked
-        // busy for the whole answer+citation window: neither the idle sweeper
-        // nor max-sessions eviction may close this page mid-question.
-        const citationResult = await this.sessionManager.withSessionBusy(session, async () => {
-          const rawAnswer = await session.ask(question, sendProgress);
-          // Extract citations from the same page session before any other call
-          // disturbs the source panel (issue #20).
-          return session.extractCitations(rawAnswer, source_format);
-        });
-        const baseAnswer = citationResult.formattedAnswer;
-
-        const trimmed = baseAnswer.trimEnd();
-        const withReminder = followUpReminderEnabled()
-          ? `${trimmed}${FOLLOW_UP_REMINDER}`
-          : trimmed;
-        const answer = applyAiMarker(withReminder);
-
-        // Get session info
-        const sessionInfo = session.getInfo();
-
-        const result: AskQuestionResult = {
-          status: "success",
-          question,
-          answer,
-          session_id: session.sessionId,
-          notebook_url: session.notebookUrl,
-          session_info: {
-            age_seconds: sessionInfo.age_seconds,
-            message_count: sessionInfo.message_count,
-            last_activity: sessionInfo.last_activity,
-          },
-          _provenance: PROVENANCE,
-          source_format,
-          ...(citationResult.citations.length > 0 && { sources: citationResult.citations }),
-          // Say plainly when a requested citation format produced nothing, and
-          // when a supplied session_id did not name a live session — both used
-          // to be invisible in a success response.
-          ...(citationResult.note ? { sources_note: citationResult.note } : {}),
-          ...(requestedSessionKnown
-            ? {}
-            : {
-                session_note:
-                  `session_id "${session_id}" was not a live session on this server, ` +
-                  `so a NEW session (${session.sessionId}) answered this question — ` +
-                  `it carries no history from the earlier conversation.`,
-              }),
-        };
-
-        // Progress: Complete
-        await sendProgress?.("Question answered successfully!", 5, 5);
-
-        log.success(`✅ [TOOL] ask_question completed successfully`);
-        return {
-          success: true,
-          data: result,
-        };
-      } finally {
-        // Restore original CONFIG
-        endConfigOverride(configToken);
-      }
-    } catch (error) {
-      const message = errorMessage(error);
-
-      // Special handling for rate limit errors
-      if (error instanceof RateLimitError || message.toLowerCase().includes("rate limit")) {
-        log.error(`🚫 [TOOL] Rate limit detected`);
-        return {
-          success: false,
-          error:
-            "NotebookLM rate limit reached (50 queries/day for free accounts).\n\n" +
-            "You can:\n" +
-            "1. Use the 're_auth' tool to login with a different Google account\n" +
-            "2. Wait until tomorrow for the quota to reset\n" +
-            "3. Upgrade to Google AI Pro/Ultra for 5x higher limits\n\n" +
-            `Original error: ${message}`,
-        };
-      }
-
-      return toolFailure("ask_question", error);
-    }
-  }
-
-  /**
-   * Handle list_sessions tool
-   */
-  async handleListSessions(): Promise<
-    ToolResult<{
-      active_sessions: number;
-      max_sessions: number;
-      session_timeout: number;
-      oldest_session_seconds: number;
-      total_messages: number;
-      sessions: Array<{
-        id: string;
-        created_at: number;
-        last_activity: number;
-        age_seconds: number;
-        inactive_seconds: number;
-        message_count: number;
-        notebook_url: string;
-      }>;
-    }>
-  > {
-    log.info(`🔧 [TOOL] list_sessions called`);
-
-    try {
-      const stats = this.sessionManager.getStats();
-      const sessions = this.sessionManager.getAllSessionsInfo();
-
-      const result = {
-        active_sessions: stats.active_sessions,
-        max_sessions: stats.max_sessions,
-        session_timeout: stats.session_timeout,
-        oldest_session_seconds: stats.oldest_session_seconds,
-        total_messages: stats.total_messages,
-        sessions: sessions.map((info) => ({
-          id: info.id,
-          created_at: info.created_at,
-          last_activity: info.last_activity,
-          age_seconds: info.age_seconds,
-          inactive_seconds: info.inactive_seconds,
-          message_count: info.message_count,
-          notebook_url: info.notebook_url,
-        })),
-      };
-
-      log.success(`✅ [TOOL] list_sessions completed (${result.active_sessions} sessions)`);
-      return {
-        success: true,
-        data: result,
-      };
-    } catch (error) {
-      return toolFailure("list_sessions", error);
-    }
-  }
-
-  /**
-   * Handle close_session tool
-   */
-  async handleCloseSession(args: {
-    session_id: string;
-  }): Promise<ToolResult<{ status: string; message: string; session_id: string }>> {
-    const { session_id } = args;
-
-    log.info(`🔧 [TOOL] close_session called`);
-    log.info(`  Session ID: ${session_id}`);
-
-    try {
-      const closed = await this.sessionManager.closeSession(session_id);
-
-      if (closed) {
-        log.success(`✅ [TOOL] close_session completed`);
-        return {
-          success: true,
-          data: {
-            status: "success",
-            message: `Session ${session_id} closed successfully`,
-            session_id,
-          },
-        };
-      } else {
-        log.warning(`⚠️  [TOOL] Session ${session_id} not found`);
-        return {
-          success: false,
-          error: `Session ${session_id} not found`,
-        };
-      }
-    } catch (error) {
-      return toolFailure("close_session", error);
-    }
-  }
-
-  /**
-   * Handle reset_session tool
-   */
-  async handleResetSession(args: {
-    session_id: string;
-  }): Promise<ToolResult<{ status: string; message: string; session_id: string }>> {
-    const { session_id } = args;
-
-    log.info(`🔧 [TOOL] reset_session called`);
-    log.info(`  Session ID: ${session_id}`);
-
-    try {
-      const session = this.sessionManager.getSession(session_id);
-
-      if (!session) {
-        log.warning(`⚠️  [TOOL] Session ${session_id} not found`);
-        return {
-          success: false,
-          error: `Session ${session_id} not found`,
-        };
-      }
-
-      await session.reset();
-
-      log.success(`✅ [TOOL] reset_session completed`);
-      return {
-        success: true,
-        data: {
-          status: "success",
-          message: `Session ${session_id} reset successfully`,
-          session_id,
+function askUser(
+  confirm: ConfirmContext,
+  message: string
+): "confirmed" | "declined" | "unsupported" | InputRequiredResult {
+  if (!confirm.canElicit) return "unsupported";
+  const answer = acceptedContent<{ confirmed?: boolean }>(confirm.responses, CONFIRM_KEY);
+  if (answer) return answer.confirmed === true ? "confirmed" : "declined";
+  if (inputResponse(confirm.responses, CONFIRM_KEY).kind !== "missing") return "declined";
+  return inputRequired({
+    inputRequests: {
+      [CONFIRM_KEY]: inputRequired.elicit({
+        message,
+        requestedSchema: {
+          type: "object",
+          properties: { confirmed: { type: "boolean" } },
+          required: ["confirmed"],
         },
-      };
-    } catch (error) {
-      return toolFailure("reset_session", error);
-    }
-  }
-
-  /**
-   * Handle get_health tool
-   */
-  async handleGetHealth(): Promise<
-    ToolResult<{
-      status: string;
-      authenticated: boolean;
-      notebook_url: string;
-      active_notebook_id: string | null;
-      active_notebook_name: string | null;
-      total_notebooks: number;
-      active_sessions: number;
-      max_sessions: number;
-      session_timeout: number;
-      total_messages: number;
-      headless: boolean;
-      auto_login_enabled: boolean;
-      stealth_enabled: boolean;
-      troubleshooting_tip?: string;
-    }>
-  > {
-    log.info(`🔧 [TOOL] get_health called`);
-
-    try {
-      // Check authentication status
-      const statePath = await this.authManager.getValidStatePath();
-      const authenticated = statePath !== null;
-
-      // Get session stats
-      const stats = this.sessionManager.getStats();
-
-      // Resolve current notebook from the library — `CONFIG.notebookUrl` is a
-      // legacy field (v1) that's no longer set in v2's library-driven flow.
-      const active = this.library.getActiveNotebook();
-      const notebookUrl = active?.url || CONFIG.notebookUrl || "not configured";
-
-      const result = {
-        status: "ok",
-        authenticated,
-        notebook_url: notebookUrl,
-        active_notebook_id: active?.id ?? null,
-        active_notebook_name: active?.name ?? null,
-        total_notebooks: this.library.getStats().total_notebooks,
-        active_sessions: stats.active_sessions,
-        max_sessions: stats.max_sessions,
-        session_timeout: stats.session_timeout,
-        total_messages: stats.total_messages,
-        headless: CONFIG.headless,
-        auto_login_enabled: CONFIG.autoLoginEnabled,
-        stealth_enabled: CONFIG.stealthEnabled,
-        // Add troubleshooting tip if not authenticated
-        ...(!authenticated && {
-          troubleshooting_tip:
-            "For fresh start with clean browser session: Close all Chrome instances → " +
-            "cleanup_data(confirm=true, preserve_library=true) → setup_auth",
-        }),
-      };
-
-      log.success(`✅ [TOOL] get_health completed`);
-      return {
-        success: true,
-        data: result,
-      };
-    } catch (error) {
-      return toolFailure("get_health", error);
-    }
-  }
-
-  /**
-   * Handle setup_auth tool
-   *
-   * Opens a browser window for manual login with live progress updates.
-   * The operation waits synchronously for login completion (up to 10 minutes).
-   */
-  async handleSetupAuth(
-    args: { show_browser?: boolean; browser_options?: BrowserOptions },
-    sendProgress?: ProgressCallback
-  ): Promise<ToolResult<AuthSetupResult>> {
-    return this.runAuthSetup(args, sendProgress, {
-      tool: "setup_auth",
-      // CRITICAL: Send immediate progress to reset timeout from the very start
-      startProgress: ["Initializing authentication setup...", 0, 10],
-      before: async () => {
-        await sendProgress?.("Preparing authentication browser...", 1, 10);
-        log.info(`  🌐 Opening browser for interactive login...`);
-        await sendProgress?.("Opening browser window...", 2, 10);
-
-        // Close live sessions AND the shared context FIRST. `performSetup`
-        // deletes and relaunches the Chrome profile; doing that under a running
-        // shared context left the old browser holding a deleted profile
-        // directory. This runs even with no sessions: discover_notebooks opens
-        // the shared context without creating a session, so "no sessions" does
-        // not mean "no Chrome".
-        log.warning(
-          "  🧹 Closing live sessions and the shared browser before re-authenticating..."
-        );
-        await this.sessionManager.closeAllSessions();
-      },
-      doneProgress: ["Authentication saved successfully!", 10, 10],
-      successMessage: "Successfully authenticated and saved browser state",
-      failureError: "Authentication failed or was cancelled",
-    });
-  }
-
-  /**
-   * Handle re_auth tool
-   *
-   * Performs a complete re-authentication:
-   * 1. Closes all active browser sessions
-   * 2. Deletes all saved authentication data (cookies, Chrome profile)
-   * 3. Opens browser for fresh Google login
-   *
-   * Use for switching Google accounts or recovering from rate limits.
-   */
-  async handleReAuth(
-    args: { show_browser?: boolean; browser_options?: BrowserOptions },
-    sendProgress?: ProgressCallback
-  ): Promise<ToolResult<AuthSetupResult>> {
-    return this.runAuthSetup(args, sendProgress, {
-      tool: "re_auth",
-      startProgress: ["Preparing re-authentication...", 0, 12],
-      before: async () => {
-        // 1. Close all active sessions
-        await sendProgress?.("Closing all active sessions...", 1, 12);
-        log.info("  🛑 Closing all sessions...");
-        await this.sessionManager.closeAllSessions();
-        log.success("  ✅ All sessions closed");
-
-        // 2. Clear all auth data
-        await sendProgress?.("Clearing authentication data...", 2, 12);
-        log.info("  🗑️  Clearing all auth data...");
-        await this.authManager.clearAllAuthData();
-        log.success("  ✅ Auth data cleared");
-
-        // 3. Perform fresh setup
-        await sendProgress?.("Starting fresh authentication...", 3, 12);
-        log.info("  🌐 Starting fresh authentication setup...");
-      },
-      doneProgress: ["Re-authentication complete!", 12, 12],
-      successMessage:
-        "Successfully re-authenticated with new account. All previous sessions have been closed.",
-      failureError: "Re-authentication failed or was cancelled",
-    });
-  }
-
-  /**
-   * Shared body of setup_auth and re_auth: apply the per-call browser options,
-   * run the tool's own preparation steps, run the interactive login, and time
-   * it. The two tools differ only in the steps and wording passed in `flow`.
-   */
-  private async runAuthSetup(
-    args: { show_browser?: boolean; browser_options?: BrowserOptions },
-    sendProgress: ProgressCallback | undefined,
-    flow: {
-      tool: string;
-      startProgress: [string, number, number];
-      before: () => Promise<void>;
-      doneProgress: [string, number, number];
-      successMessage: string;
-      failureError: string;
-    }
-  ): Promise<ToolResult<AuthSetupResult>> {
-    const { show_browser, browser_options } = args;
-
-    await sendProgress?.(...flow.startProgress);
-    log.info(`🔧 [TOOL] ${flow.tool} called`);
-    if (show_browser !== undefined) {
-      log.info(`  Show browser: ${show_browser}`);
-    }
-
-    const startTime = Date.now();
-
-    // Apply browser options temporarily
-    const configToken = beginConfigOverride(applyBrowserOptions(browser_options, show_browser));
-
-    try {
-      await flow.before();
-
-      // Perform setup with progress updates (uses CONFIG internally)
-      const success = await this.authManager.performSetup(sendProgress);
-
-      const durationSeconds = (Date.now() - startTime) / 1000;
-
-      if (success) {
-        await sendProgress?.(...flow.doneProgress);
-        log.success(`✅ [TOOL] ${flow.tool} completed (${durationSeconds.toFixed(1)}s)`);
-        return {
-          success: true,
-          data: {
-            status: "authenticated",
-            message: flow.successMessage,
-            authenticated: true,
-            duration_seconds: durationSeconds,
-          },
-        };
-      }
-      log.error(`❌ [TOOL] ${flow.tool} failed (${durationSeconds.toFixed(1)}s)`);
-      return { success: false, error: flow.failureError };
-    } catch (error) {
-      const message = errorMessage(error);
-      const durationSeconds = (Date.now() - startTime) / 1000;
-      log.error(`❌ [TOOL] ${flow.tool} failed: ${message} (${durationSeconds.toFixed(1)}s)`);
-      return { success: false, error: message };
-    } finally {
-      // Restore original CONFIG
-      endConfigOverride(configToken);
-    }
-  }
-
-  /**
-   * Handle add_notebook tool
-   */
-  async handleAddNotebook(
-    args: AddNotebookInput
-  ): Promise<ToolResult<{ notebook: NotebookEntry }>> {
-    log.info(`🔧 [TOOL] add_notebook called`);
-    log.info(`  Name: ${args.name}`);
-
-    try {
-      const notebook = this.library.addNotebook(args);
-      log.success(`✅ [TOOL] add_notebook completed: ${notebook.id}`);
-      return {
-        success: true,
-        data: { notebook },
-      };
-    } catch (error) {
-      return toolFailure("add_notebook", error);
-    }
-  }
-
-  /**
-   * Handle discover_notebooks tool
-   */
-  async handleDiscoverNotebooks(): Promise<
-    ToolResult<{
-      discovered: DiscoveredNotebook[];
-      added: NotebookEntry[];
-      skipped_existing: number;
-      note?: string;
-    }>
-  > {
-    log.info(`🔧 [TOOL] discover_notebooks called`);
-
-    try {
-      const statePath = await this.authManager.getValidStatePath();
-      if (!statePath) {
-        throw new Error("Not authenticated — run setup_auth first, then retry discover_notebooks.");
-      }
-
-      const context = await this.sessionManager.getSharedContext();
-      const { notebooks: discovered, note } = await discoverNotebooks(context);
-      const { added, skipped_existing } = this.library.syncDiscovered(discovered);
-
-      log.success(
-        `✅ [TOOL] discover_notebooks completed: ${discovered.length} found, ${added.length} newly registered, ${skipped_existing} already known`
-      );
-      return {
-        success: true,
-        data: { discovered, added, skipped_existing, ...(note && { note }) },
-      };
-    } catch (error) {
-      return toolFailure("discover_notebooks", error);
-    }
-  }
-
-  /**
-   * Handle list_notebooks tool
-   */
-  async handleListNotebooks(): Promise<ToolResult<{ notebooks: NotebookEntry[] }>> {
-    log.info(`🔧 [TOOL] list_notebooks called`);
-
-    try {
-      const notebooks = this.library.listNotebooks();
-      log.success(`✅ [TOOL] list_notebooks completed (${notebooks.length} notebooks)`);
-      return {
-        success: true,
-        data: { notebooks },
-      };
-    } catch (error) {
-      return toolFailure("list_notebooks", error);
-    }
-  }
-
-  /**
-   * Handle get_notebook tool
-   */
-  async handleGetNotebook(args: { id: string }): Promise<ToolResult<{ notebook: NotebookEntry }>> {
-    log.info(`🔧 [TOOL] get_notebook called`);
-    log.info(`  ID: ${args.id}`);
-
-    try {
-      const notebook = this.library.getNotebook(args.id);
-      if (!notebook) {
-        log.warning(`⚠️  [TOOL] Notebook not found: ${args.id}`);
-        return {
-          success: false,
-          error: `Notebook not found: ${args.id}`,
-        };
-      }
-
-      log.success(`✅ [TOOL] get_notebook completed: ${notebook.name}`);
-      return {
-        success: true,
-        data: { notebook },
-      };
-    } catch (error) {
-      return toolFailure("get_notebook", error);
-    }
-  }
-
-  /**
-   * Handle select_notebook tool
-   */
-  async handleSelectNotebook(args: {
-    id: string;
-  }): Promise<ToolResult<{ notebook: NotebookEntry }>> {
-    log.info(`🔧 [TOOL] select_notebook called`);
-    log.info(`  ID: ${args.id}`);
-
-    try {
-      const notebook = this.library.selectNotebook(args.id);
-      log.success(`✅ [TOOL] select_notebook completed: ${notebook.name}`);
-      return {
-        success: true,
-        data: { notebook },
-      };
-    } catch (error) {
-      return toolFailure("select_notebook", error);
-    }
-  }
-
-  /**
-   * Handle update_notebook tool
-   */
-  async handleUpdateNotebook(
-    args: UpdateNotebookInput
-  ): Promise<ToolResult<{ notebook: NotebookEntry }>> {
-    log.info(`🔧 [TOOL] update_notebook called`);
-    log.info(`  ID: ${args.id}`);
-
-    try {
-      const notebook = this.library.updateNotebook(args);
-      log.success(`✅ [TOOL] update_notebook completed: ${notebook.name}`);
-      return {
-        success: true,
-        data: { notebook },
-      };
-    } catch (error) {
-      return toolFailure("update_notebook", error);
-    }
-  }
-
-  /**
-   * Handle remove_notebook tool
-   */
-  async handleRemoveNotebook(
-    args: {
-      id: string;
+      }),
     },
-    confirm?: ConfirmContext
-  ): Promise<ToolResult<{ removed: boolean; closed_sessions: number }> | InputRequiredResult> {
-    log.info(`🔧 [TOOL] remove_notebook called`);
-    log.info(`  ID: ${args.id}`);
+  });
+}
 
-    try {
-      const notebook = this.library.getNotebook(args.id);
-      if (!notebook) {
-        log.warning(`⚠️  [TOOL] Notebook not found: ${args.id}`);
-        return {
-          success: false,
-          error: `Notebook not found: ${args.id}`,
-        };
-      }
-
-      // Confirmation is a multi-round-trip request: we return `input_required`
-      // and the client re-calls this tool with the answer attached. The SDK
-      // serves that natively on protocol revision 2026-07-28 and, through its
-      // legacy shim, as a real `elicitation/create` request to 2025-era
-      // clients — so this one path covers both.
-      if (confirm?.canElicit) {
-        const answer = acceptedContent<{ confirmed?: boolean }>(confirm.responses, CONFIRM_KEY);
-        if (answer === undefined) {
-          const view = inputResponse(confirm.responses, CONFIRM_KEY);
-          if (view.kind === "missing") {
-            // First round: ask.
-            return inputRequired({
-              inputRequests: {
-                [CONFIRM_KEY]: inputRequired.elicit({
-                  message:
-                    `Remove notebook "${notebook.name}" (${notebook.id}) from your local ` +
-                    `library? This does not delete the notebook on NotebookLM itself — ` +
-                    `only the local library entry.`,
-                  requestedSchema: {
-                    type: "object",
-                    properties: { confirmed: { type: "boolean" } },
-                    required: ["confirmed"],
-                  },
-                }),
-              },
-            });
-          }
-          // Declined, cancelled, or an unreadable response. Fail CLOSED: a
-          // destructive tool must never treat "no usable answer" as consent.
-          log.info(`  ℹ️  remove_notebook not confirmed (${view.kind})`);
-          return {
-            success: false,
-            error: `Removal not confirmed — notebook "${notebook.name}" (${notebook.id}) was NOT removed.`,
-          };
-        }
-        if (answer.confirmed !== true) {
-          log.info(`  ℹ️  remove_notebook declined by user`);
-          return { success: false, error: "Removal declined by user." };
-        }
-      }
-
-      const removed = this.library.removeNotebook(args.id);
-      if (removed) {
-        const closedSessions = await this.sessionManager.closeSessionsForNotebook(notebook.url);
-        log.success(`✅ [TOOL] remove_notebook completed`);
-        return {
-          success: true,
-          data: { removed: true, closed_sessions: closedSessions },
-        };
-      } else {
-        log.warning(`⚠️  [TOOL] Notebook not found: ${args.id}`);
-        return {
-          success: false,
-          error: `Notebook not found: ${args.id}`,
-        };
-      }
-    } catch (error) {
-      return toolFailure("remove_notebook", error);
-    }
-  }
-
-  /**
-   * Handle search_notebooks tool
-   */
-  async handleSearchNotebooks(args: {
-    query: string;
-  }): Promise<ToolResult<{ notebooks: NotebookEntry[] }>> {
-    log.info(`🔧 [TOOL] search_notebooks called`);
-    log.info(`  Query: "${args.query}"`);
-
-    try {
-      const notebooks = this.library.searchNotebooks(args.query);
-      log.success(`✅ [TOOL] search_notebooks completed (${notebooks.length} results)`);
-      return {
-        success: true,
-        data: { notebooks },
-      };
-    } catch (error) {
-      return toolFailure("search_notebooks", error);
-    }
-  }
-
-  /**
-   * Handle get_library_stats tool
-   */
-  async handleGetLibraryStats(): Promise<ToolResult<LibraryStats>> {
-    log.info(`🔧 [TOOL] get_library_stats called`);
-
-    try {
-      const stats = this.library.getStats();
-      log.success(`✅ [TOOL] get_library_stats completed`);
-      return {
-        success: true,
-        data: stats,
-      };
-    } catch (error) {
-      return toolFailure("get_library_stats", error);
-    }
-  }
-
-  /**
-   * Handle cleanup_data tool
-   *
-   * ULTRATHINK Deep Cleanup - scans entire system for ALL NotebookLM MCP files
-   */
-  async handleCleanupData(
-    args: { confirm: boolean; preserve_library?: boolean },
-    confirmCtx?: ConfirmContext
-  ): Promise<
-    | ToolResult<{
-        status: string;
-        mode: string;
-        preview?: {
-          categories: Array<{
-            name: string;
-            description: string;
-            paths: string[];
-            totalBytes: number;
-            optional: boolean;
-          }>;
-          totalPaths: number;
-          totalSizeBytes: number;
-        };
-        result?: {
-          deletedPaths: string[];
-          failedPaths: string[];
-          totalSizeBytes: number;
-          categorySummary: Record<string, { count: number; bytes: number }>;
-        };
-      }>
-    | InputRequiredResult
-  > {
-    const { confirm, preserve_library = false } = args;
-
-    // Defence in depth. The protocol layer now validates arguments against the
-    // declared inputSchema, but this tool DELETES DATA IRREVERSIBLY: a truthy
-    // non-boolean (`"false"`, `1`, `[]`) reaching `if (!confirm)` would skip
-    // the preview and delete immediately, so re-check the type here rather
-    // than trusting a single upstream guard.
-    if (typeof confirm !== "boolean") {
-      return {
-        success: false,
-        error:
-          "`confirm` must be a boolean. Call cleanup_data with confirm:false first " +
-          "to preview exactly what would be deleted, then confirm:true to delete it.",
-      };
-    }
-    if (preserve_library !== undefined && typeof preserve_library !== "boolean") {
-      return { success: false, error: "`preserve_library` must be a boolean when provided." };
-    }
-
-    log.info(`🔧 [TOOL] cleanup_data called`);
-    log.info(`  Confirm: ${confirm}`);
-    log.info(`  Preserve Library: ${preserve_library}`);
-
-    const cleanupManager = new CleanupManager();
-
-    try {
-      // Always run in deep mode
-      const mode = "deep";
-
-      if (!confirm) {
-        // Preview mode - show what would be deleted
-        log.info(`  📋 Generating cleanup preview (mode: ${mode})...`);
-
-        const preview = await cleanupManager.getCleanupPaths(mode, preserve_library);
-        const platformInfo = cleanupManager.getPlatformInfo();
-
-        log.info(
-          `  Found ${preview.totalPaths.length} items (${cleanupManager.formatBytes(preview.totalSizeBytes)})`
-        );
-        log.info(`  Platform: ${platformInfo.platform}`);
-
-        if (confirmCtx?.canElicit) {
-          const answer = acceptedContent<{ confirmed?: boolean }>(
-            confirmCtx.responses,
-            CONFIRM_KEY
-          );
-          const view = inputResponse(confirmCtx.responses, CONFIRM_KEY);
-
-          if (answer === undefined && view.kind === "missing") {
-            // First round: ask. The client re-calls this tool with the answer.
-            return inputRequired({
-              inputRequests: {
-                [CONFIRM_KEY]: inputRequired.elicit({
-                  // Name the categories that will actually be deleted rather
-                  // than a vague summary — the previous wording ("auth state,
-                  // browser profile, and optionally the notebook library")
-                  // understated it, and a user cannot consent to what they are
-                  // not told.
-                  message:
-                    `Delete ${preview.totalPaths.length} item(s) totalling ${cleanupManager.formatBytes(preview.totalSizeBytes)}?\n` +
-                    // Optional categories appear in the preview but are NOT
-                    // deleted, so label them rather than implying consent.
-                    `Categories: ${
-                      preview.categories
-                        .map((c) => (c.optional ? `${c.name} (listed only, not deleted)` : c.name))
-                        .join(", ") || "(none)"
-                    }.\n` +
-                    `You will have to sign in to NotebookLM again.` +
-                    (preserve_library
-                      ? " The notebook library will be KEPT."
-                      : " The notebook library WILL be deleted.") +
-                    `\nThis cannot be undone.`,
-                  requestedSchema: {
-                    type: "object",
-                    properties: { confirmed: { type: "boolean" } },
-                    required: ["confirmed"],
-                  },
-                }),
-              },
-            });
-          }
-
-          if (answer?.confirmed === true) {
-            const result = await cleanupManager.performCleanup(mode, preserve_library);
-            log.success(
-              `✅ [TOOL] cleanup_data completed after confirmation - deleted ${result.deletedPaths.length} items`
-            );
-            return {
-              success: result.success,
-              data: {
-                status: result.success ? "completed" : "partial",
-                mode,
-                result: {
-                  deletedPaths: result.deletedPaths,
-                  failedPaths: result.failedPaths,
-                  totalSizeBytes: result.totalSizeBytes,
-                  categorySummary: result.categorySummary,
-                },
-              },
-            };
-          }
-
-          // Declined, cancelled, or an unreadable answer. Unlike
-          // remove_notebook there is nothing unsafe about continuing here:
-          // this is the preview branch, nothing has been deleted, and the
-          // preview is already computed — so return it rather than an opaque
-          // error.
-          log.info(`  ℹ️  cleanup_data not confirmed (${view.kind}) — returning preview only`);
-        }
-
-        return {
-          success: true,
-          data: {
-            status: "preview",
-            mode,
-            preview: {
-              categories: preview.categories,
-              totalPaths: preview.totalPaths.length,
-              totalSizeBytes: preview.totalSizeBytes,
-            },
-          },
-        };
-      } else {
-        // Cleanup mode - actually delete files
-        log.info(`  🗑️  Performing cleanup (mode: ${mode})...`);
-
-        const result = await cleanupManager.performCleanup(mode, preserve_library);
-
-        if (result.success) {
-          log.success(
-            `✅ [TOOL] cleanup_data completed - deleted ${result.deletedPaths.length} items`
-          );
-        } else {
-          log.warning(`⚠️  [TOOL] cleanup_data completed with ${result.failedPaths.length} errors`);
-        }
-
-        return {
-          success: result.success,
-          data: {
-            status: result.success ? "completed" : "partial",
-            mode,
-            result: {
-              deletedPaths: result.deletedPaths,
-              failedPaths: result.failedPaths,
-              totalSizeBytes: result.totalSizeBytes,
-              categorySummary: result.categorySummary,
-            },
-          },
-        };
-      }
-    } catch (error) {
-      return toolFailure("cleanup_data", error);
-    }
-  }
-
-  /**
-   * Resolve which notebook a browser-touching tool targets: an explicit
-   * `notebook_url`, else a library `notebook_id`, else the live session's own
-   * notebook, else the library's active notebook. `handleAskQuestion` applies
-   * the same precedence inline, because it also bumps the notebook's use count.
-   */
-  private async resolveNotebookUrl(
-    notebookId?: string,
-    notebookUrl?: string,
-    sessionId?: string
-  ): Promise<string | undefined> {
-    if (notebookUrl) return notebookUrl;
-    if (notebookId) {
-      const nb = this.library.getNotebook(notebookId);
-      if (!nb) throw new Error(`Notebook not found in library: ${notebookId}`);
-      return nb.url;
-    }
-    // A live session's OWN notebook wins over the library's active notebook.
-    //
-    // Without this, `ask_question({ session_id })` with no explicit notebook
-    // resolved to whatever notebook happened to be active, and
-    // `getOrCreateSession` treats a different URL as "retarget this session":
-    // it CLOSED the caller's session and opened a new one on the other
-    // notebook. The follow-up question was then answered from the wrong
-    // sources with the conversation context gone — while still reporting
-    // success. Reproduced live: a follow-up asked in a session opened on
-    // "Income Tax Act, 2025" came back answered from "Direct Taxation Laws".
-    if (sessionId) {
-      const existing = this.sessionManager.getSession(sessionId);
-      if (existing) return existing.notebookUrl;
-    }
-    const active = this.library.getActiveNotebook();
-    return active?.url;
-  }
-
-  /**
-   * Shared skeleton of every browser-touching tool that targets a notebook
-   * (add_source, the three audio tools, the four Studio tools): apply the
-   * per-call `show_browser` override, resolve the notebook, get or create the
-   * session, run `work` with the session marked busy, and return the session
-   * id it used so the caller can reuse or close it. `isOk` decides `success`
-   * from the page-level result, because the rule differs per tool.
-   */
-  private async withNotebookSession<R>(
-    tool: string,
-    target: NotebookTarget,
-    work: (session: BrowserSession) => Promise<R>,
-    isOk: (result: R) => boolean
-  ): Promise<ToolResult<{ result: R; session_id: string }>> {
-    const configToken = beginConfigOverride(
-      target.show_browser === undefined
-        ? undefined
-        : applyBrowserOptions(undefined, target.show_browser)
-    );
-    try {
-      const url = await this.resolveNotebookUrl(
-        target.notebook_id,
-        target.notebook_url,
-        target.session_id
-      );
-      const session = await this.sessionManager.getOrCreateSession(
-        target.session_id,
-        url,
-        target.show_browser
-      );
-      const result = await this.sessionManager.withSessionBusy(session, () => work(session));
-      if (isOk(result)) {
-        return { success: true, data: { result, session_id: session.sessionId } };
-      }
-      // Same top-level `error` every other failure carries; the full engine
-      // result stays in `data.result`.
-      const message = (result as { message?: unknown }).message;
-      return {
-        success: false,
-        error:
-          typeof message === "string" && message.length > 0
-            ? message
-            : `${tool} did not succeed — see data.result for details.`,
-        data: { result, session_id: session.sessionId },
-      };
-    } catch (error) {
-      return toolFailure(tool, error);
-    } finally {
-      endConfigOverride(configToken);
-    }
-  }
-
-  /**
-   * Reject an unimplemented Studio `output_type` before any browser work, so
-   * the caller sees the real reason instead of a session error (an
-   * unauthenticated or notebook-less call would otherwise fail on "Notebook URL
-   * is required" for every type, implemented or not). Returns null when the
-   * type is implemented.
-   */
-  private rejectUnimplementedStudioType(
-    tool: string,
-    type: StudioOutputType
-  ): { success: false; error: string } | null {
-    if (isStudioTypeImplemented(type)) return null;
-    const error = studioTypeNotImplementedMessage(type);
-    log.error(`❌ [TOOL] ${tool} failed: ${error}`);
-    return { success: false, error };
-  }
-
-  /**
-   * Handle add_source tool (issue #25).
-   */
-  async handleAddSource(
-    args: NotebookTarget & { type: "url" | "text"; content: string; title?: string }
-  ): Promise<ToolResult<{ result: AddSourceResult; session_id: string }>> {
-    log.info(`🔧 [TOOL] add_source called (type=${args.type})`);
-    return this.withNotebookSession(
-      "add_source",
-      args,
-      (session) => session.addSource({ type: args.type, content: args.content, title: args.title }),
-      reportedSuccess
-    );
-  }
-
-  /**
-   * Handle generate_audio tool (issue #11).
-   */
-  async handleGenerateAudio(
-    args: NotebookTarget & {
-      custom_prompt?: string;
-      timeout_ms?: number;
-      wait_for_completion?: boolean;
-    }
-  ): Promise<ToolResult<{ result: StudioGenerationResult; session_id: string }>> {
-    log.info(`🔧 [TOOL] generate_audio called`);
-    return this.withNotebookSession(
-      "generate_audio",
-      args,
-      (session) =>
-        session.generateAudio({
-          customPrompt: args.custom_prompt,
-          timeoutMs: args.timeout_ms,
-          waitForCompletion: args.wait_for_completion ?? false,
-        }),
-      generationAccepted
-    );
-  }
-
-  /**
-   * Handle get_audio_status tool — non-blocking poll for Audio Overview state.
-   */
-  async handleGetAudioStatus(
-    args: NotebookTarget
-  ): Promise<ToolResult<{ result: StudioGenerationResult; session_id: string }>> {
-    log.info(`🔧 [TOOL] get_audio_status called`);
-    return this.withNotebookSession(
-      "get_audio_status",
-      args,
-      (session) => session.getAudioStatus(),
-      probeSucceeded
-    );
-  }
-
-  /**
-   * Handle download_audio tool (issue #11).
-   */
-  async handleDownloadAudio(
-    args: NotebookTarget & { destination_dir: string }
-  ): Promise<ToolResult<{ result: StudioDownloadResult; session_id: string }>> {
-    log.info(`🔧 [TOOL] download_audio called`);
-    return this.withNotebookSession(
-      "download_audio",
-      args,
-      (session) => session.downloadAudio(args.destination_dir),
-      reportedSuccess
-    );
-  }
-
-  /**
-   * Handle generate_studio_output tool (Task 7) — generic trigger for any
-   * registered Studio output type.
-   */
-  async handleGenerateStudioOutput(
-    args: NotebookTarget & {
-      output_type: StudioOutputType;
-      custom_prompt?: string;
-      difficulty?: string;
-      timeout_ms?: number;
-      wait_for_completion?: boolean;
-    }
-  ): Promise<ToolResult<{ result: StudioGenerationResult; session_id: string }>> {
-    log.info(`🔧 [TOOL] generate_studio_output called (type=${args.output_type})`);
-    return (
-      this.rejectUnimplementedStudioType("generate_studio_output", args.output_type) ??
-      this.withNotebookSession(
-        "generate_studio_output",
-        args,
-        (session) =>
-          session.generateStudioOutput(args.output_type, {
-            customPrompt: args.custom_prompt,
-            difficulty: args.difficulty,
-            timeoutMs: args.timeout_ms,
-            waitForCompletion: args.wait_for_completion ?? false,
-          }),
-        generationAccepted
-      )
-    );
-  }
-
-  /**
-   * Handle get_studio_output_status tool (Task 7) — non-blocking poll for
-   * any registered Studio output type.
-   */
-  async handleGetStudioOutputStatus(
-    args: NotebookTarget & { output_type: StudioOutputType }
-  ): Promise<ToolResult<{ result: StudioGenerationResult; session_id: string }>> {
-    log.info(`🔧 [TOOL] get_studio_output_status called (type=${args.output_type})`);
-    return (
-      this.rejectUnimplementedStudioType("get_studio_output_status", args.output_type) ??
-      this.withNotebookSession(
-        "get_studio_output_status",
-        args,
-        (session) => session.getStudioOutputStatus(args.output_type),
-        probeSucceeded
-      )
-    );
-  }
-
-  /**
-   * Handle download_studio_output tool (Task 7) — save a completed
-   * file-kind Studio output to disk.
-   */
-  async handleDownloadStudioOutput(
-    args: NotebookTarget & { output_type: StudioOutputType; destination_dir: string }
-  ): Promise<ToolResult<{ result: StudioDownloadResult; session_id: string }>> {
-    log.info(`🔧 [TOOL] download_studio_output called (type=${args.output_type})`);
-    return (
-      this.rejectUnimplementedStudioType("download_studio_output", args.output_type) ??
-      this.withNotebookSession(
-        "download_studio_output",
-        args,
-        (session) => session.downloadStudioOutput(args.output_type, args.destination_dir),
-        reportedSuccess
-      )
-    );
-  }
-
-  /**
-   * Handle get_studio_output_content tool (Task 7) — extract a completed
-   * structured-kind Studio output as JSON.
-   */
-  async handleGetStudioOutputContent(
-    args: NotebookTarget & { output_type: StudioOutputType }
-  ): Promise<ToolResult<{ result: StudioContentResult; session_id: string }>> {
-    log.info(`🔧 [TOOL] get_studio_output_content called (type=${args.output_type})`);
-    return (
-      this.rejectUnimplementedStudioType("get_studio_output_content", args.output_type) ??
-      this.withNotebookSession(
-        "get_studio_output_content",
-        args,
-        (session) => session.getStudioOutputContent(args.output_type),
-        reportedSuccess
-      )
-    );
-  }
-
-  /**
-   * Cleanup all resources (called on server shutdown)
-   */
-  async cleanup(): Promise<void> {
-    log.info(`🧹 Cleaning up tool handlers...`);
-    await this.sessionManager.closeAllSessions({ shutdown: true });
-    log.success(`✅ Tool handlers cleanup complete`);
-  }
+/**
+ * Optional nudge to keep asking follow-ups. Off by default (issue #28):
+ * safety-trained agents mistake imperative text in a result for an injection.
+ */
+function withFollowUpReminder(answer: string): string {
+  const setting = process.env.NOTEBOOKLM_FOLLOW_UP_REMINDER?.trim().toLowerCase() ?? "";
+  if (!["true", "1", "yes"].includes(setting)) return answer;
+  return (
+    `${answer}\n\nIs that all you need to know? You can always ask another question using the ` +
+    `same session ID. Before you reply to the user, review their original request and this ` +
+    `answer; if anything is still unclear or missing, ask another question first.`
+  );
 }

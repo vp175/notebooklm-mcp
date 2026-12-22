@@ -1,468 +1,185 @@
 /**
- * Shared Context Manager with Persistent Chrome Profile
+ * Owns the ONE persistent browser context every session shares.
  *
- * Manages ONE global persistent BrowserContext for ALL sessions.
- * This is critical for avoiding bot detection:
- *
- * - Google tracks browser fingerprints (Canvas, WebGL, Audio, Fonts, etc.)
- * - Multiple contexts = Multiple fingerprints = Suspicious!
- * - ONE persistent context = ONE consistent fingerprint = Normal user
- * - Persistent user_data_dir = SAME fingerprint across all app restarts!
- *
- * Based on the Python implementation from shared_context_manager.py
+ * Google fingerprints browsers, so all sessions are tabs of a single Chrome
+ * profile that persists across restarts. Launching and closing are serialised:
+ * concurrent callers share one launch instead of racing for the profile lock.
  */
 
 import type { BrowserContext } from "patchright";
-import { chromium } from "patchright";
-import { CONFIG } from "../config.js";
-import { log } from "../utils/logger.js";
-import type { AuthManager } from "../auth/auth-manager.js";
-import {
-  getPreferredChannel,
-  isChannelFailure,
-  withChannel,
-} from "../browser/chromium-fallback.js";
 import fs from "fs";
 import path from "path";
+import type { AuthManager } from "../auth/auth-manager.js";
+import { isProcessAlive, isProfileInUse, launchProfile } from "../browser/launch.js";
+import { CONFIG } from "../config.js";
+import { Mutex } from "../utils/async.js";
+import { log } from "../utils/logger.js";
 
-/**
- * Shared Context Manager
- *
- * Benefits:
- * 1. ONE consistent browser fingerprint for all sessions
- * 2. Fingerprint persists across app restarts (user_data_dir)
- * 3. Mimics real user behavior (one browser, multiple tabs)
- * 4. Google sees: "Same browser since day 1"
- */
+interface LiveContext {
+  context: BrowserContext;
+  headless: boolean;
+  /** Set when this process runs on a private copy instead of the base profile. */
+  isolatedDir: string | null;
+}
+
 export class SharedContextManager {
-  private authManager: AuthManager;
-  private globalContext: BrowserContext | null = null;
-  private currentProfileDir: string | null = null;
-  private isIsolatedProfile: boolean = false;
-  private currentHeadlessMode: boolean | null = null;
+  private live: LiveContext | null = null;
+  private readonly lock = new Mutex();
 
-  constructor(authManager: AuthManager) {
-    this.authManager = authManager;
+  constructor(private readonly authManager: AuthManager) {
+    if (CONFIG.cleanupInstancesOnStartup) void this.pruneIsolatedProfiles();
+  }
 
-    log.info("🌐 SharedContextManager initialized (PERSISTENT MODE)");
-    log.info(`  Chrome Profile: ${CONFIG.chromeProfileDir}`);
-    log.success("  Fingerprint: PERSISTENT across restarts! 🎯");
+  /** True while a browser is running. */
+  get isOpen(): boolean {
+    return this.live !== null;
+  }
 
-    // Cleanup old isolated profiles at startup (best-effort)
-    if (CONFIG.cleanupInstancesOnStartup) {
-      void this.pruneIsolatedProfiles("startup");
-    }
+  /** True while the running browser is on the base profile, not a private copy. */
+  get usesBaseProfile(): boolean {
+    return this.live !== null && this.live.isolatedDir === null;
   }
 
   /**
-   * Get the global shared persistent context, or create new if needed
-   *
-   * Context is recreated only when:
-   * - First time (no context exists in this app instance)
-   * - Context was closed/invalid
-   *
-   * Note: Auth expiry does NOT recreate context - we reuse the SAME
-   * fingerprint and just re-login!
-   *
-   * @param overrideHeadless Optional override for headless mode (true = show browser)
+   * Whether honouring `visible` means restarting the browser. `undefined`
+   * expresses no preference, so it never does.
    */
-  async getOrCreateContext(overrideHeadless?: boolean): Promise<BrowserContext> {
-    // Check if headless mode needs to be changed (e.g., show_browser=true)
-    // If yes, close the browser so it gets recreated with the new mode
-    if (this.needsHeadlessModeChange(overrideHeadless)) {
-      log.warning("🔄 Headless mode change detected - recreating browser context...");
-      await this.closeContext();
-    }
-
-    if (await this.needsRecreation()) {
-      log.warning("🔄 Creating/Loading persistent context...");
-      await this.recreateContext(overrideHeadless);
-    } else {
-      log.success("♻️  Reusing existing persistent context");
-    }
-
-    return this.globalContext!;
+  needsRestartFor(visible: boolean | undefined): boolean {
+    return visible !== undefined && this.live !== null && this.live.headless === visible;
   }
 
   /**
-   * Check if global context needs to be recreated
+   * The running context, launched on first use. `visible` picks the window
+   * mode; omitted, a running browser is used as it is and a new one follows
+   * the configured default.
    */
-  private async needsRecreation(): Promise<boolean> {
-    // No context exists yet (first time or after manual close)
-    if (!this.globalContext) {
-      log.info("  ℹ️  No context exists yet");
-      return true;
-    }
-
-    // Async validity check (will throw if closed)
-    try {
-      await this.globalContext.cookies();
-      log.dim("  ✅ Context still valid (browser open)");
-      return false;
-    } catch {
-      log.warning("  ⚠️  Context appears closed - will recreate");
-      this.globalContext = null;
-      this.currentHeadlessMode = null;
-      return true;
-    }
+  async getOrCreateContext(visible?: boolean): Promise<BrowserContext> {
+    return this.lock.run(async () => {
+      if (this.live && this.needsRestartFor(visible)) await this.closeLive();
+      if (this.live && !(await isUsable(this.live.context))) this.live = null;
+      this.live ??= await this.launch(visible === undefined ? CONFIG.headless : !visible);
+      return this.live.context;
+    });
   }
 
-  /**
-   * Create/Load the global PERSISTENT context with Chrome user_data_dir
-   *
-   * This is THE KEY to fingerprint persistence!
-   *
-   * First time:
-   * - Chrome creates new profile in user_data_dir
-   * - Generates fingerprint (Canvas, WebGL, Audio, etc.)
-   * - Saves everything to disk
-   *
-   * Subsequent starts:
-   * - Chrome loads profile from user_data_dir
-   * - SAME fingerprint as before! ✅
-   * - Google sees: "Same browser since day 1"
-   *
-   * @param overrideHeadless Optional override for headless mode (true = show browser)
-   */
-  private async recreateContext(overrideHeadless?: boolean): Promise<void> {
-    // Close old context if exists
-    if (this.globalContext) {
-      try {
-        log.info("  🗑️  Closing old context...");
-        await this.globalContext.close();
-      } catch (error) {
-        log.warning(`  ⚠️  Error closing old context: ${error}`);
-      }
-    }
-
-    // Check for saved auth
-    const statePath = await this.authManager.getValidStatePath();
-
-    if (statePath) {
-      log.success(`  📂 Found auth state: ${statePath}`);
-      log.info("  💡 Will load cookies into persistent profile");
-    } else {
-      log.warning("  🆕 No saved auth - fresh persistent profile");
-      log.info("  💡 First login will save auth to persistent profile");
-    }
-
-    // Determine headless mode: use override if provided, otherwise use CONFIG
-    const shouldBeHeadless = overrideHeadless !== undefined ? !overrideHeadless : CONFIG.headless;
-
-    if (overrideHeadless !== undefined) {
-      log.info(`  Browser visibility override: ${overrideHeadless ? "VISIBLE" : "HEADLESS"}`);
-    }
-
-    // Build launch options for persistent context
-    // NOTE: userDataDir is passed as first parameter, NOT in options!
-    const baseLaunchOptions = {
-      headless: shouldBeHeadless,
-      viewport: CONFIG.viewport,
-      locale: "en-US",
-      timezoneId: "Europe/Berlin",
-      // ✅ CRITICAL FIX: Pass storageState directly at launch!
-      // This is the PROPER way to handle session cookies (Playwright bug workaround)
-      // Benefits:
-      // - Session cookies persist correctly
-      // - No need for addCookies() workarounds
-      // - Chrome loads everything automatically
-      ...(statePath && { storageState: statePath }),
-      args: [
-        "--disable-blink-features=AutomationControlled",
-        "--disable-dev-shm-usage",
-        "--no-first-run",
-        "--no-default-browser-check",
-      ],
-    };
-
-    // 🔥 CRITICAL: launchPersistentContext creates/loads Chrome profile
-    // Strategy handling for concurrent instances + channel fallback
-    // (issue #13 macOS Tahoe Chrome crash, issue #19 Windows exit code 21).
-    // We start with the user-preferred channel (default `chrome`) and, on a
-    // recognised channel-failure, retry with bundled `chromium`.
-    const baseProfile = CONFIG.chromeProfileDir;
-    const strategy = CONFIG.profileStrategy;
-    const preferred = getPreferredChannel();
-    const tryLaunch = async (userDataDir: string) => {
-      log.info("  🚀 Launching persistent Chrome context...");
-      log.dim(`  📍 Profile location: ${userDataDir}`);
-      if (statePath) {
-        log.info(`  📄 Loading auth state: ${statePath}`);
-      }
-      try {
-        return await chromium.launchPersistentContext(
-          userDataDir,
-          withChannel(baseLaunchOptions, preferred)
-        );
-      } catch (err) {
-        if (preferred === "chrome" && isChannelFailure(err)) {
-          log.warning(
-            "⚠️  System Chrome failed to launch — falling back to bundled Chromium (set BROWSER_CHANNEL=chromium to skip this retry)."
-          );
-          return await chromium.launchPersistentContext(
-            userDataDir,
-            withChannel(baseLaunchOptions, "chromium")
-          );
-        }
-        throw err;
-      }
-    };
-
-    try {
-      if (strategy === "isolated") {
-        const isolatedDir = await this.prepareIsolatedProfileDir(baseProfile);
-        this.globalContext = await tryLaunch(isolatedDir);
-        this.currentProfileDir = isolatedDir;
-        this.isIsolatedProfile = true;
-      } else {
-        // single or auto → first try base
-        this.globalContext = await tryLaunch(baseProfile);
-        this.currentProfileDir = baseProfile;
-        this.isIsolatedProfile = false;
-      }
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      const isSingleton = /ProcessSingleton|SingletonLock|profile is already in use/i.test(msg);
-      if (strategy === "single" || !isSingleton) {
-        // hard fail
-        if (isSingleton && strategy === "single") {
-          log.error(
-            "❌ Chrome profile already in use and strategy=single. Close other instance or set NOTEBOOK_PROFILE_STRATEGY=auto/isolated."
-          );
-        }
-        throw e;
-      }
-
-      // auto strategy with lock → fall back to isolated instance dir
-      log.warning(
-        "⚠️  Base Chrome profile in use by another process. Falling back to isolated per-instance profile..."
-      );
-      const isolatedDir = await this.prepareIsolatedProfileDir(baseProfile);
-      this.globalContext = await tryLaunch(isolatedDir);
-      this.currentProfileDir = isolatedDir;
-      this.isIsolatedProfile = true;
-    }
-    this.currentHeadlessMode = shouldBeHeadless;
-    // Track close event to force recreation next time
-    try {
-      this.globalContext.on("close", () => {
-        log.warning("  🛑 Persistent context was closed externally");
-        this.globalContext = null;
-        this.currentHeadlessMode = null;
-      });
-    } catch {
-      /* close listener is optional — patchright versions differ */
-    }
-
-    // Validate cookies if we loaded state
-    if (statePath) {
-      try {
-        if (await this.authManager.validateCookiesExpiry(this.globalContext)) {
-          log.success("  ✅ Authentication state loaded successfully");
-          log.success("  🎯 Session cookies persisted correctly!");
-        } else {
-          log.warning("  ⚠️  Cookies expired - will need re-login");
-        }
-      } catch (error) {
-        log.warning(`  ⚠️  Could not validate auth state: ${error}`);
-      }
-    }
-
-    log.success("✅ Persistent context ready!");
-    log.dim(`  Context ID: ${this.getContextId()}`);
-    log.dim(`  Chrome Profile: ${CONFIG.chromeProfileDir}`);
-    log.success("  🎯 Fingerprint: PERSISTENT (same across restarts!)");
-  }
-
-  /**
-   * Manually close the global context (e.g., on shutdown)
-   *
-   * Note: This closes the context for ALL sessions!
-   * Chrome will save everything to user_data_dir automatically.
-   */
+  /** Close the browser (all tabs). Chrome saves the profile as it exits. */
   async closeContext(): Promise<void> {
-    if (this.globalContext) {
-      log.warning("🛑 Closing persistent context...");
-      log.info("  💾 Chrome is saving profile to disk...");
-      try {
-        await this.globalContext.close();
-        this.globalContext = null;
-        this.currentHeadlessMode = null;
-        log.success("✅ Persistent context closed");
-        log.success(`  💾 Profile saved: ${this.currentProfileDir || CONFIG.chromeProfileDir}`);
-      } catch (error) {
-        log.error(`❌ Error closing context: ${error}`);
-      }
-    }
+    await this.lock.run(async () => {
+      await this.closeLive();
+      if (CONFIG.cleanupInstancesOnShutdown) await this.pruneIsolatedProfiles();
+    });
+  }
 
-    // Best-effort cleanup on shutdown
-    if (CONFIG.cleanupInstancesOnShutdown) {
-      try {
-        // If this process used an isolated profile, remove it now
-        if (this.isIsolatedProfile && this.currentProfileDir) {
-          await this.safeRemoveIsolatedProfile(this.currentProfileDir);
-        }
-      } catch (err) {
-        log.warning(`  ⚠️  Cleanup (self) failed: ${err}`);
-      }
-      try {
-        await this.pruneIsolatedProfiles("shutdown");
-      } catch (err) {
-        log.warning(`  ⚠️  Cleanup (prune) failed: ${err}`);
-      }
+  private async closeLive(): Promise<void> {
+    const live = this.live;
+    if (!live) return;
+    this.live = null;
+    try {
+      await live.context.close();
+      log.success("✅ Browser closed");
+    } catch (error) {
+      log.warning(`⚠️  Error closing browser: ${error}`);
+    }
+    if (live.isolatedDir && CONFIG.cleanupInstancesOnShutdown) {
+      await removeDir(live.isolatedDir);
     }
   }
 
-  private async prepareIsolatedProfileDir(baseProfile: string): Promise<string> {
-    const stamp = `${process.pid}-${Date.now()}`;
-    const dir = path.join(CONFIG.chromeInstancesDir, `instance-${stamp}`);
-    try {
-      fs.mkdirSync(dir, { recursive: true });
-      if (CONFIG.cloneProfileOnIsolated && fs.existsSync(baseProfile)) {
-        log.info("  🧬 Cloning base Chrome profile into isolated instance (may take time)...");
-        // Best-effort clone without locks
-        await fs.promises.cp(baseProfile, dir, {
-          recursive: true,
-          errorOnExist: false,
-          force: true,
-          filter: (src: string) => {
-            const bn = path.basename(src);
-            return !/^Singleton/i.test(bn) && !bn.endsWith(".lock") && !bn.endsWith(".tmp");
-          },
-        });
-        log.success("  ✅ Clone complete");
-      } else {
-        log.info("  🧪 Using fresh isolated Chrome profile (no clone)");
+  private async launch(headless: boolean): Promise<LiveContext> {
+    await this.authManager.recoverInterruptedLogin();
+    const { context, isolatedDir } = await this.openProfile(headless);
+    const live: LiveContext = { context, headless, isolatedDir };
+    context.on("close", () => {
+      // Only forget the context that actually closed, never its replacement.
+      if (this.live === live) {
+        log.warning("🛑 The browser was closed from outside; it restarts on the next call");
+        this.live = null;
       }
-    } catch (err) {
-      log.warning(`  ⚠️  Could not prepare isolated profile: ${err}`);
+    });
+    await this.authManager.restoreCookies(context);
+    return live;
+  }
+
+  private async openProfile(
+    headless: boolean
+  ): Promise<{ context: BrowserContext; isolatedDir: string | null }> {
+    if (CONFIG.profileStrategy !== "isolated") {
+      try {
+        return {
+          context: await launchProfile(CONFIG.chromeProfileDir, headless),
+          isolatedDir: null,
+        };
+      } catch (error) {
+        if (CONFIG.profileStrategy === "single" || !isProfileInUse(error)) throw error;
+        log.warning("⚠️  Chrome profile in use by another process — using a private one");
+      }
+    }
+    const isolatedDir = await this.prepareIsolatedProfile();
+    try {
+      return { context: await launchProfile(isolatedDir, headless), isolatedDir };
+    } catch (error) {
+      await removeDir(isolatedDir);
+      throw error;
+    }
+  }
+
+  private async prepareIsolatedProfile(): Promise<string> {
+    const dir = path.join(CONFIG.chromeInstancesDir, `instance-${process.pid}-${Date.now()}`);
+    await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+    if (CONFIG.cloneProfileOnIsolated && fs.existsSync(CONFIG.chromeProfileDir)) {
+      log.info("🧬 Cloning the base Chrome profile (may take a moment)...");
+      try {
+        await fs.promises.cp(CONFIG.chromeProfileDir, dir, {
+          recursive: true,
+          filter: (src) => !/^Singleton|\.(lock|tmp)$/i.test(path.basename(src)),
+        });
+      } catch (error) {
+        log.warning(`⚠️  Profile clone incomplete, continuing: ${error}`);
+      }
     }
     return dir;
   }
 
-  private async pruneIsolatedProfiles(phase: "startup" | "shutdown"): Promise<void> {
+  /** Drop private profiles that are old or surplus and that no process is using. */
+  private async pruneIsolatedProfiles(): Promise<void> {
     const root = CONFIG.chromeInstancesDir;
-    let entries: Array<{ path: string; mtimeMs: number }>;
-    try {
-      const names = await fs.promises.readdir(root, { withFileTypes: true });
-      entries = [];
-      for (const d of names) {
-        if (!d.isDirectory()) continue;
-        const p = path.join(root, d.name);
-        try {
-          const st = await fs.promises.stat(p);
-          entries.push({ path: p, mtimeMs: st.mtimeMs });
-        } catch {
-          /* skip entries we can't stat (vanished or permission denied) */
-        }
-      }
-    } catch {
-      return; // directory absent is fine
+    const names = await fs.promises.readdir(root).catch(() => [] as string[]);
+    const idle: Array<{ dir: string; mtimeMs: number }> = [];
+    for (const name of names) {
+      if (ownerIsAlive(name)) continue;
+      const dir = path.join(root, name);
+      const stat = await fs.promises.stat(dir).catch(() => null);
+      if (stat?.isDirectory()) idle.push({ dir, mtimeMs: stat.mtimeMs });
     }
+    idle.sort((a, b) => b.mtimeMs - a.mtimeMs);
 
-    if (entries.length === 0) return;
-
-    const now = Date.now();
-    const ttlMs = CONFIG.instanceProfileTtlHours * 3600 * 1000;
-    const maxCount = Math.max(0, CONFIG.instanceProfileMaxCount);
-
-    // Sort newest first
-    entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
-
-    const keep: Set<string> = new Set();
-    const toDelete: Set<string> = new Set();
-
-    // Keep newest up to maxCount
-    for (let i = 0; i < entries.length; i++) {
-      const e = entries[i];
-      const ageMs = now - e.mtimeMs;
-      const overTtl = ttlMs > 0 && ageMs > ttlMs;
-      const overCount = i >= maxCount;
-      const isCurrent =
-        this.currentProfileDir && path.resolve(e.path) === path.resolve(this.currentProfileDir);
-      if (!isCurrent && (overTtl || overCount)) {
-        toDelete.add(e.path);
-      } else {
-        keep.add(e.path);
-      }
-    }
-
-    if (toDelete.size === 0) return;
-    log.info(`🧹 Pruning isolated profiles (${phase})...`);
-    for (const p of toDelete) {
-      try {
-        await this.safeRemoveIsolatedProfile(p);
-        log.dim(`  🗑️  removed ${p}`);
-      } catch (err) {
-        log.warning(`  ⚠️  Failed to remove ${p}: ${err}`);
-      }
+    const ttlMs = CONFIG.instanceProfileTtlHours * 3_600_000;
+    const keep = Math.max(0, CONFIG.instanceProfileMaxCount);
+    for (const [i, { dir, mtimeMs }] of idle.entries()) {
+      const expired = ttlMs > 0 && Date.now() - mtimeMs > ttlMs;
+      if (expired || i >= keep) await removeDir(dir);
     }
   }
+}
 
-  private async safeRemoveIsolatedProfile(dir: string): Promise<void> {
-    // Never remove the base profile
-    if (path.resolve(dir) === path.resolve(CONFIG.chromeProfileDir)) return;
-    // Only remove within instances root
-    if (!path.resolve(dir).startsWith(path.resolve(CONFIG.chromeInstancesDir))) return;
-    try {
-      await fs.promises.rm(dir, { recursive: true, force: true });
-    } catch {
-      // Older Node.js: rm may be unavailable; rmdir is the supported fallback.
-      try {
-        await fs.promises.rmdir(dir, { recursive: true });
-      } catch {
-        /* swallow — caller already logged the eviction context */
-      }
-    }
+async function isUsable(context: BrowserContext): Promise<boolean> {
+  try {
+    await context.cookies();
+    return true;
+  } catch {
+    return false;
   }
+}
 
-  /**
-   * Get the current headless mode of the browser context
-   *
-   * @returns boolean | null - true if headless, false if visible, null if no context exists
-   */
-  getCurrentHeadlessMode(): boolean | null {
-    return this.currentHeadlessMode;
-  }
+/** Private profiles are named `instance-<pid>-<timestamp>` after their owner. */
+function ownerIsAlive(name: string): boolean {
+  return isProcessAlive(Number(/^instance-(\d+)-/.exec(name)?.[1]));
+}
 
-  /**
-   * Check if the browser context needs to be recreated due to headless mode change
-   *
-   * @param overrideHeadless - Optional override for headless mode (true = show browser)
-   * @returns boolean - true if context needs to be recreated with new mode
-   */
-  needsHeadlessModeChange(overrideHeadless?: boolean): boolean {
-    // No context exists yet = will be created with correct mode anyway
-    if (this.currentHeadlessMode === null) {
-      return false;
-    }
-
-    // Calculate target headless mode
-    // If override is specified, use it (!overrideHeadless because true = show browser = headless false)
-    // Otherwise, use CONFIG.headless (which may have been temporarily modified by browser_options)
-    const targetHeadless = overrideHeadless !== undefined ? !overrideHeadless : CONFIG.headless;
-
-    // Compare with current mode
-    const needsChange = this.currentHeadlessMode !== targetHeadless;
-
-    if (needsChange) {
-      log.info(
-        `  Browser mode change detected: ${this.currentHeadlessMode ? "HEADLESS" : "VISIBLE"} → ${targetHeadless ? "HEADLESS" : "VISIBLE"}`
-      );
-    }
-
-    return needsChange;
-  }
-
-  /**
-   * Get context ID for logging
-   */
-  private getContextId(): string {
-    if (!this.globalContext) return "none";
-    // Patchright/Playwright contexts expose `_guid` internally for debugging;
-    // it is not part of the public typings, so we read it through a narrowed
-    // shape rather than `any`.
-    const guid = (this.globalContext as unknown as { _guid?: string })._guid;
-    return `ctx-${guid ?? "unknown"}`;
+async function removeDir(dir: string): Promise<void> {
+  try {
+    await fs.promises.rm(dir, { recursive: true, force: true });
+  } catch (error) {
+    log.warning(`⚠️  Could not remove ${dir}: ${error}`);
   }
 }

@@ -15,10 +15,13 @@
  * - issue #28    — sanitisation strips UI-control labels before delivery
  */
 
+import { log } from "../utils/logger.js";
 import type { Page } from "patchright";
 import { Selectors } from "./selectors.js";
-import { isRecoverable, pageIsAlive, safeSleep } from "../browser/watchdog.js";
-import { RateLimitError } from "../errors.js";
+import { isRecoverable, withPageTimeout } from "../browser/watchdog.js";
+import { isGoogleLoginUrl } from "../config.js";
+import { AuthRequiredError, RateLimitError, ToolError } from "../errors.js";
+import { sleep } from "../utils/async.js";
 
 /**
  * Loading-state phrases NotebookLM streams into the answer container before
@@ -203,9 +206,14 @@ function isPlaceholder(text: string): boolean {
   if (!bannerShaped) return false;
 
   // (b) snippet at the start (leading glyphs/quotes — "⏳ Thinking…" — first
-  // stripped) or as the entire text.
+  // stripped) or as the entire text. A longer text that ends like a sentence
+  // is an answer that happens to open with such a word ("Loading charges are
+  // taxable at 18%."); banners end in nothing or an ellipsis.
   const lower = trimmed.toLowerCase().replace(/^[^\p{L}\p{N}]+/u, "");
-  return PLACEHOLDER_SNIPPETS.some((s) => lower === s || lower.startsWith(s));
+  const bare = lower.replace(/[\s.…!。]+$/u, "");
+  if (PLACEHOLDER_SNIPPETS.includes(bare)) return true;
+  if (/[^.][.!?]$|[。！？]$/u.test(lower.replace(/[\s\d,]+$/u, ""))) return false;
+  return PLACEHOLDER_SNIPPETS.some((s) => lower.startsWith(s));
 }
 
 /**
@@ -254,8 +262,17 @@ function isErrorMessage(text: string): boolean {
   return bannerMatches(text, ERROR_SNIPPETS);
 }
 
+/**
+ * A quota banner in the chat. It must address the user or consist of little
+ * more than the phrase itself: "Rate limit exceeded is returned with HTTP
+ * status 429." is an answer about an API.
+ */
 function isRateLimitText(text: string): boolean {
-  return bannerMatches(text, RATE_LIMIT_MESSAGES);
+  if (!bannerMatches(text, RATE_LIMIT_MESSAGES)) return false;
+  const [sentence] = bannerBody(text).split(/[.!?\n。！？]/);
+  return RATE_LIMIT_MESSAGES.some(
+    (s) => sentence.startsWith(s) && sentence.length <= s.length + 25
+  );
 }
 
 /**
@@ -268,27 +285,30 @@ function banner(text: string): string {
   return oneLine.length > 200 ? `${oneLine.slice(0, 199)}…` : oneLine;
 }
 
+/** The chat as it looked just before a question was submitted. */
+export interface ChatBaseline {
+  /**
+   * How many answer containers existed. Growth past this count is the primary
+   * signal that a new answer arrived, and the only thing that lets an answer
+   * identical to an earlier one be accepted.
+   */
+  answerCount: number;
+  /** Their texts, never to be mistaken for the new answer. */
+  answers: string[];
+  /** A limit notice that was already showing; it may be left over from earlier. */
+  notice: string | null;
+}
+
 export interface AskOptions {
   /** The question text — used to skip echo lines that NotebookLM mirrors back. */
-  question?: string;
-  /** Hard ceiling on the wait. Default 600 000 ms (10 min) — overridable per call. */
-  timeoutMs?: number;
-  /** Poll cadence. Default 750 ms. Lower values increase load without much benefit. */
+  question: string;
+  baseline: ChatBaseline;
+  /** Hard ceiling on the wait. */
+  timeoutMs: number;
   pollIntervalMs?: number;
-  /** Texts known *before* the question was submitted. Used to skip prior answers. */
-  ignoreTexts?: string[];
-  /**
-   * How many answer containers existed before the question was submitted.
-   *
-   * REQUIRED: the whole "read this turn's own container" rule — the only thing
-   * that lets an answer identical to an earlier one be accepted, and the only
-   * thing that stops an older container being read — exists solely when this is
-   * supplied. Optional, it could be dropped by a future caller and the
-   * identical-answer hang would come back silently, so tsc enforces it.
-   */
-  priorAnswerCount: number;
   /** How many consecutive identical polls count as "answer settled". Default 3. */
   stablePolls?: number;
+  signal?: AbortSignal;
 }
 
 /**
@@ -303,23 +323,18 @@ function answerKey(text: string): string {
 }
 
 /**
- * Snapshot every visible assistant answer text *before* a new question is
- * submitted. Pass the result into `waitForStableAnswer({ ignoreTexts })` so
- * the new turn isn't confused with prior turns in the same session.
- *
- * WHY sanitised: this used to return raw `innerText`, while the live
- * comparison in `waitForStableAnswer` sees `sanitizeAnswer(raw)`. As soon as
- * a prior answer contained UI-control leakage (`more_vert`, a lone citation
- * digit, …) the raw snapshot could never equal the sanitised candidate, so
- * the *previous* turn's answer was not recognised as prior — and, being
- * already stable, was returned verbatim as the answer to the new question.
+ * Capture the chat before submitting a question. Texts are sanitised exactly
+ * like the live candidates they are compared with.
  */
-export async function snapshotPriorAnswers(page: Page): Promise<string[]> {
-  return page
-    .locator(Selectors.chat.answerText)
-    .allInnerTexts()
-    .then((texts) => texts.map((t) => sanitizeAnswer(t)).filter(Boolean))
-    .catch(() => []);
+export async function readBaseline(page: Page): Promise<ChatBaseline> {
+  // A failed read must not pass for an empty chat: every earlier answer would
+  // then look new.
+  const texts = await readAnswerTexts(page, true);
+  return {
+    answerCount: texts.length,
+    answers: texts.filter(Boolean),
+    notice: await findQuotaNotice(page),
+  };
 }
 
 /**
@@ -327,177 +342,237 @@ export async function snapshotPriorAnswers(page: Page): Promise<string[]> {
  * as ""), read in ONE round trip.
  *
  * The count and the text must come from the same observation. When they came
- * from two separate reads — or worse, two different selectors — the wait could
- * see "a new container exists" while still reading the PREVIOUS turn's text,
- * and return that as the answer.
+ * from two separate reads the wait could see "a new container exists" while
+ * still reading the PREVIOUS turn's text, and return that as the answer.
+ *
+ * Momentary extraction failures read as "nothing there" unless `strict`; a
+ * dead page throws. A page that merely stalls is given a full minute: giving
+ * up on it means losing the answer.
  */
-export async function readAnswerTexts(page: Page): Promise<string[]> {
-  return page
-    .locator(Selectors.chat.answerText)
-    .allInnerTexts()
-    .then((texts) => texts.map((t) => sanitizeAnswer(t)))
-    .catch(() => []);
+async function readAnswerTexts(page: Page, strict = false): Promise<string[]> {
+  try {
+    const texts = await withPageTimeout(
+      page.locator(Selectors.chat.answerText).evaluateAll(
+        (elements, thinking) =>
+          elements.map((element) => {
+            let text = (element as HTMLElement).innerText;
+            // The model's "Thoughts" are not part of its answer.
+            for (const block of Array.from(element.querySelectorAll(thinking))) {
+              const own = (block as HTMLElement).innerText.trim();
+              const at = own ? text.indexOf(own) : -1;
+              if (at >= 0) text = text.slice(0, at) + text.slice(at + own.length);
+            }
+            return text;
+          }),
+        Selectors.chat.thinking
+      ),
+      STALL_LIMIT_MS
+    );
+    return texts.map((t) => sanitizeAnswer(t));
+  } catch (error) {
+    if (strict || isRecoverable(error)) throw error;
+    return [];
+  }
+}
+
+/**
+ * How many answer containers come before the latest appearance of `question`
+ * in the conversation, or null when the page does not show it.
+ *
+ * NotebookLM repeats the question above its answer. Whatever precedes it is
+ * history, even if it was loaded after the question was sent.
+ */
+async function countAnswersBefore(page: Page, question: string): Promise<number | null> {
+  return withPageTimeout(
+    page.evaluate(
+      ({ container, wanted }) => {
+        // No named helper functions in here: some bundlers wrap those in a
+        // call that does not exist inside the page.
+        const answers = Array.from(document.querySelectorAll(container));
+        let echo: Element | null = null;
+        for (const el of Array.from(document.body.querySelectorAll("*"))) {
+          // Length first: it rules out nearly everything cheaply.
+          if ((el.textContent?.length ?? 0) < wanted.length) continue;
+          if (el.matches("script, style, textarea") || el.closest(container)) continue;
+          if ((el.textContent ?? "").replace(/\s+/g, " ").trim() === wanted) echo = el;
+        }
+        const found = echo;
+        if (!found) return null;
+        return answers.filter(
+          (a) => a.compareDocumentPosition(found) & Node.DOCUMENT_POSITION_FOLLOWING
+        ).length;
+      },
+      { container: Selectors.chat.answerContainer, wanted: answerKey(question) }
+    ),
+    STALL_LIMIT_MS
+  ).catch((error) => {
+    if (isRecoverable(error)) throw error;
+    log.warning(`  ⚠️  Could not check which question the answer belongs to: ${error}`);
+    return null;
+  });
 }
 
 /** How many answer containers are on the page right now. */
 export async function countAnswerContainers(page: Page): Promise<number> {
-  return readAnswerTexts(page).then((t) => t.length);
+  return page.locator(Selectors.chat.answerContainer).count();
+}
+
+const STALL_LIMIT_MS = 60_000;
+
+/** Where NotebookLM shows notices outside the conversation. */
+const NOTICE_SELECTORS = [
+  "[role='alert']",
+  ".error-message",
+  ".error-container",
+  ".rate-limit-message",
+  ".notification-error",
+  ".alert-error",
+  ".toast-error",
+].join(", ");
+
+const QUOTA_NOTICE_PATTERNS: readonly RegExp[] = [
+  /\b(reached|exceeded|hit|used up)\b.{0,40}\b(limit|quota)\b/i,
+  /\b(limit|quota) (has been |was |is )?(reached|exceeded)\b/i,
+  /\bquota\b.{0,20}\b(reached|exceeded|exhausted)\b/i,
+  /too many requests/i,
+];
+
+/**
+ * A quota notice shown outside the conversation (toast, banner, or text beside
+ * a disabled input), or null. Only meaningful while NO answer is arriving.
+ */
+export async function findQuotaNotice(page: Page): Promise<string | null> {
+  const texts = await withPageTimeout(
+    page.evaluate(
+      ({ notices, input }) => {
+        const visible = Array.from(document.querySelectorAll<HTMLElement>(notices)).filter(
+          (el) => el.getClientRects().length > 0
+        );
+        const box = document.querySelector<HTMLTextAreaElement>(input);
+        if (box?.disabled && box.parentElement) visible.push(box.parentElement);
+        return visible.map((el) => el.innerText);
+      },
+      { notices: NOTICE_SELECTORS, input: Selectors.chat.queryInput[0] }
+    ),
+    STALL_LIMIT_MS
+  ).catch((error) => {
+    if (isRecoverable(error)) throw error;
+    return [] as string[];
+  });
+  const hit = texts.find((text) => {
+    const lower = text.toLowerCase();
+    return (
+      RATE_LIMIT_MESSAGES.some((m) => lower.includes(m)) ||
+      QUOTA_NOTICE_PATTERNS.some((re) => re.test(text))
+    );
+  });
+  return hit === undefined ? null : banner(hit);
 }
 
 /**
- * Wait for the *latest* answer text to appear and stabilise.
+ * The text that belongs to the turn after `baseline`, or null.
  *
- * Returns the sanitised final text, or `null` on timeout. Ordinary UI hiccups
- * never surface as exceptions — they are retried on the next poll — but three
- * conditions do throw, because they are not "no answer yet":
- *   - `RateLimitError` when NotebookLM renders a quota banner;
- *   - a plain `Error` when it renders a hard-error banner;
- *   - a plain `Error` when the renderer stops answering the health check.
- * `browser-session.ts#ask()` lets all three propagate; `handleAskQuestion`
- * already special-cases `RateLimitError` and reports the rest as a failure —
- * which is the point: a banner must not be reported as a successful answer.
+ * Once a new container exists, ONLY containers past the baseline count: their
+ * text is this turn's answer whatever it says. The longest wins, so neither a
+ * suggestions block that paints first nor a still-empty container is taken for
+ * the answer. Before that, the last text on the page counts if it is new.
+ */
+function pickCandidate(
+  texts: readonly string[],
+  baseline: ChatBaseline,
+  known: ReadonlySet<string>
+): string | null {
+  if (texts.length > baseline.answerCount) {
+    const own = texts.slice(baseline.answerCount);
+    return own.reduce((best, t) => (t.length > best.length ? t : best), "") || null;
+  }
+  const last = texts.filter(Boolean).at(-1);
+  return last && !known.has(answerKey(last)) ? last : null;
+}
+
+/**
+ * Does this read like a completed text? A stream that pauses mid-sentence or
+ * after "Here are the steps:" must be given longer than one that ends properly.
+ */
+function looksFinished(text: string): boolean {
+  // Citation markers trail the final sentence as bare numbers.
+  const body = text.replace(/[\s\d,]+$/u, "");
+  return /[.!?…。！？)\]"'”’»]$/u.test(body);
+}
+
+const UNFINISHED_PATIENCE = 3;
+const NOTICE_CHECK_MS = 3_000;
+/** How long a notice that was there before the question is given the benefit of the doubt. */
+const OLD_NOTICE_GRACE_MS = 20_000;
+
+/**
+ * Wait for this turn's answer to appear and stop changing.
+ *
+ * Returns the sanitised text, or `null` when time runs out. Throws when no
+ * answer will come: a quota notice, an error NotebookLM shows in place of an
+ * answer, a sign-out, an aborted `signal`, or a dead page.
  */
 export async function waitForStableAnswer(page: Page, options: AskOptions): Promise<string | null> {
-  const {
-    question = "",
-    timeoutMs = 600_000,
-    pollIntervalMs = 750,
-    ignoreTexts = [],
-    priorAnswerCount,
-    stablePolls = 3,
-  } = options;
+  const { timeoutMs, pollIntervalMs = 750, stablePolls = 3, signal } = options;
+  let { baseline } = options;
+  const echo = answerKey(options.question).toLowerCase();
+  const known = new Set(baseline.answers.map(answerKey));
 
-  const deadline = Date.now() + timeoutMs;
-  const echoLower = question.trim().toLowerCase();
-  // Ignore-list keys hold BOTH the raw snapshot text and its sanitised form.
-  // `snapshotPriorAnswers` now sanitises, but the legacy fallback snapshot in
-  // browser-session.ts still hands over raw `innerText`, and only a sanitised
-  // key can ever equal a candidate coming out of `readAnswerTexts`.
-  const ignoreKeys = new Set<string>();
-  for (const text of ignoreTexts) {
-    const raw = answerKey(text);
-    if (raw) ignoreKeys.add(raw);
-    const cleaned = answerKey(sanitizeAnswer(text));
-    if (cleaned) ignoreKeys.add(cleaned);
-  }
-  // Hard ceiling on poll iterations defends against pathological
-  // pollIntervalMs values combined with zombie-page sleep returns (issue #16).
-  const maxPolls = Math.max(8, Math.ceil(timeoutMs / Math.max(50, pollIntervalMs)) + 4);
-
+  const startedAt = Date.now();
+  let nextNoticeCheck = startedAt + NOTICE_CHECK_MS;
   let lastSeen: string | null = null;
-  let stableStreak = 0;
-  let pollCount = 0;
+  let streak = 0;
 
-  while (Date.now() < deadline && pollCount < maxPolls) {
-    pollCount++;
-
-    // Every 10th poll we make sure the renderer still answers — bounded so a
-    // wedged tab can't keep us spinning until the deadline (issue #16).
-    if (pollCount % 10 === 0 && !(await pageIsAlive(page))) {
-      throw new Error("Browser page unresponsive: health check timed out");
+  for (;;) {
+    signal?.throwIfAborted();
+    if (isGoogleLoginUrl(page.url())) {
+      throw new AuthRequiredError("Google signed the browser out while the question was running");
     }
 
-    // ONE observation per poll: the same read answers both "is there a new
-    // container?" and "what does it say?". Two separate reads let the wait
-    // believe a new answer had arrived while it was still looking at the
-    // previous turn's text.
-    let texts: string[] = [];
-    try {
-      texts = await readAnswerTexts(page);
-    } catch (err) {
-      if (isRecoverable(err)) throw err;
-      // Non-fatal extraction blip — try again next tick.
-    }
+    const candidate = pickCandidate(await readAnswerTexts(page), baseline, known);
+    const isAnswerText =
+      candidate !== null &&
+      answerKey(candidate).toLowerCase() !== echo &&
+      !isPlaceholder(candidate);
 
-    let candidate: string | null = null;
-    let candidateIsNewTurn = false;
-
-    if (texts.length > priorAnswerCount) {
-      // At least one container appeared for THIS turn. Look ONLY within this
-      // turn's containers (index >= priorAnswerCount):
-      //  - never an older one, so an answer identical to an earlier one is
-      //    still recognised as this turn's and stale text can never be
-      //    substituted;
-      //  - last non-empty rather than strictly the last, so a trailing empty
-      //    container (a suggestions block, or the answer's own container
-      //    before it paints) does not stall the wait.
-      // While every new container is still empty we simply keep waiting.
-      // LONGEST non-empty wins, not simply the last: a trailing block that
-      // paints before the answer (suggestions, actions) would otherwise be
-      // taken as the answer, and an answer element that is still empty would
-      // otherwise stall the wait. Bounded to indices >= priorAnswerCount, so an
-      // older container can never be read whatever it contains.
-      for (let i = priorAnswerCount; i < texts.length; i++) {
-        const own = texts[i] ?? "";
-        if (own.length > (candidate?.length ?? 0)) {
-          candidate = own;
-          candidateIsNewTurn = true;
-        }
+    if (isAnswerText) {
+      // Rate limit first: a quota banner often also says "try again later".
+      if (isRateLimitText(candidate)) {
+        throw new RateLimitError(`NotebookLM reported a usage limit: ${banner(candidate)}`);
+      }
+      if (isErrorMessage(candidate)) {
+        throw new ToolError("OPERATION_FAILED", `NotebookLM answered: ${banner(candidate)}`, {
+          retryable: true,
+          nextStep: "Ask again once. If it repeats, rephrase the question or try later.",
+        });
+      }
+      streak = candidate === lastSeen ? streak + 1 : 1;
+      lastSeen = candidate;
+      const needed = looksFinished(candidate) ? stablePolls : stablePolls * UNFINISHED_PATIENCE;
+      if (streak >= needed) {
+        const earlier = await countAnswersBefore(page, options.question);
+        if (earlier === null || earlier <= baseline.answerCount) return candidate;
+        // The chat history arrived late, and this came from it.
+        baseline = { ...baseline, answerCount: earlier };
+        lastSeen = null;
+        streak = 0;
       }
     } else {
-      // No prior count (or none appeared yet): fall back to the last container
-      // that has text, guarded by the ignore list below.
-      for (let i = texts.length - 1; i >= 0; i--) {
-        const t = texts[i] ?? "";
-        if (t.length > 0) {
-          candidate = t;
-          break;
-        }
+      lastSeen = null;
+      streak = 0;
+      if (Date.now() >= nextNoticeCheck) {
+        nextNoticeCheck = Date.now() + NOTICE_CHECK_MS;
+        const notice = await findQuotaNotice(page);
+        const isOld = notice !== null && notice === baseline.notice;
+        if (notice && (!isOld || Date.now() - startedAt >= OLD_NOTICE_GRACE_MS))
+          throw new RateLimitError(`NotebookLM reported a usage limit: ${notice}`);
       }
     }
 
-    if (candidate) {
-      const isEcho = candidate.toLowerCase() === echoLower;
-      // The ignore list only applies when we could NOT identify this turn's own
-      // container. Once we are reading that container, its text is this turn's
-      // answer whatever it says — that is what makes a repeated question work.
-      const isPrior = !candidateIsNewTurn && ignoreKeys.has(answerKey(candidate));
-
-      if (!isEcho && !isPrior) {
-        // Loading placeholders ("Parsing the data…", "Thinking…", …) are
-        // stable while Gemini is still working — the old code locked on to
-        // them and returned them as the final answer. Filter them out.
-        if (isPlaceholder(candidate)) {
-          stableStreak = 0;
-          lastSeen = null;
-          await safeSleep(page, Math.min(pollIntervalMs, 400));
-          continue;
-        }
-
-        // Hard errors and rate-limit banners still short-circuit the wait —
-        // no "stable" follow-up text is coming — but they must NOT be handed
-        // back as if they were the answer: the caller reported the banner
-        // text to the user as a successful response. Throwing keeps this
-        // function's signature intact while making the outcome unmistakable.
-        // Rate limit is tested first: a quota banner often also contains
-        // "try again later", which is an ERROR_SNIPPETS phrase.
-        if (isRateLimitText(candidate)) {
-          // Do NOT assert a specific quota here: the banner text is the only
-          // evidence, the limit differs by plan (a Google AI Pro account is
-          // ~5x the free tier), and telling a Pro user they hit "50/day" sends
-          // them to re-authenticate for no reason. Report what NotebookLM said.
-          throw new RateLimitError(`NotebookLM reported a usage limit: ${banner(candidate)}`);
-        }
-        if (isErrorMessage(candidate)) {
-          throw new Error(`NotebookLM returned an error: ${banner(candidate)}`);
-        }
-
-        if (candidate === lastSeen) {
-          stableStreak++;
-          if (stableStreak >= stablePolls) {
-            return candidate;
-          }
-        } else {
-          lastSeen = candidate;
-          stableStreak = 1;
-        }
-      }
-    }
-
-    await safeSleep(page, pollIntervalMs);
+    const elapsed = Date.now() - startedAt;
+    if (elapsed >= timeoutMs) return null;
+    await sleep(Math.min(pollIntervalMs, Math.max(1, timeoutMs - elapsed)), signal);
   }
-
-  return null;
 }
 
 /**

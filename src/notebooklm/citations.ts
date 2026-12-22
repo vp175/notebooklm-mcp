@@ -13,10 +13,11 @@
  *      Markers mount a beat AFTER the answer text settles, so a single read
  *      taken the moment the text stabilises finds nothing and the tool
  *      silently reports "no sources" for an answer that plainly has them.
- *   2. For each marker, click it to open the source panel, wait until the
- *      highlighted passage is demonstrably *this* citation's (a freshly
- *      rendered highlight, or text that differs from the one just read),
- *      then press Escape so the chat input stays usable for follow-ups.
+ *   2. For each marker, click it and read the passage from the pop-up that
+ *      names its source. On layouts without the pop-up, wait until the passage
+ *      highlighted in the source panel is demonstrably *this* citation's (a
+ *      freshly rendered highlight, or text that differs from the one just
+ *      read). Then press Escape so the chat input stays usable.
  *   3. Return structured `Citation[]` and a formatted variant of the answer
  *      according to the requested `SourceFormat`.
  *
@@ -64,8 +65,11 @@ const MARKER_POLL_MS = 250;
 const MARKER_WAIT_MS = 4_000;
 /** Per-citation excerpt cap, and the batch ceiling across all citations. */
 const EXCERPT_POLL_MS = 150;
-const EXCERPT_TIMEOUT_MS = 1_800;
-const EXCERPT_TOTAL_BUDGET_MS = 15_000;
+/** The page freezes for seconds while the source viewer renders a large PDF. */
+const EXCERPT_TIMEOUT_MS = 8_000;
+const EXCERPT_TOTAL_BUDGET_MS = 30_000;
+/** How long a highlight may stand alone before it is used instead of the pop-up. */
+const POPUP_GRACE_MS = 1_500;
 /** Hard ceiling on any single `page.evaluate`, so a wedged renderer can't hang us. */
 const EVAL_BUDGET_MS = 2_000;
 
@@ -101,7 +105,8 @@ export interface ExtractCitationsResult {
 export async function extractCitations(
   page: Page,
   answerText: string,
-  format: SourceFormat = "none"
+  format: SourceFormat = "none",
+  signal?: AbortSignal
 ): Promise<ExtractCitationsResult> {
   if (format === "none") {
     return { citations: [], formattedAnswer: answerText };
@@ -132,11 +137,14 @@ export async function extractCitations(
 
   const citations: Citation[] = [];
   for (const stub of rawCitations) {
+    signal?.throwIfAborted();
     // Batch ceiling: with dozens of markers, per-citation caps alone could
     // add minutes to a question. Past the budget we keep the citation but
     // skip its excerpt (sourceName still goes through).
     const sourceText =
-      Date.now() < batchDeadline ? await extractExcerpt(page, stub.number, previousExcerpt) : "";
+      Date.now() < batchDeadline
+        ? await extractExcerpt(page, stub, previousExcerpt, batchDeadline)
+        : "";
     if (sourceText) previousExcerpt = sourceText;
     citations.push({
       marker: `[${stub.number}]`,
@@ -294,6 +302,35 @@ async function readHighlight(page: Page, preferFresh: boolean): Promise<Highligh
 }
 
 /**
+ * The passage in the pop-up of `sourceName`'s marker, or "" while it is not
+ * there. Pop-ups that were already open when the marker was clicked are ignored.
+ */
+async function readPopup(page: Page, sourceName: string): Promise<string> {
+  const popup = await evaluateBounded<{ title: string; text: string }>(
+    page,
+    `
+      (() => {
+        const last = (sel) => {
+          const all = document.querySelectorAll(sel);
+          return all.length > 0 ? all[all.length - 1] : null;
+        };
+        const text = last(${JSON.stringify(Selectors.citations.popupText)});
+        const title = last(${JSON.stringify(Selectors.citations.popupTitle)});
+        if (!text || text.hasAttribute(${JSON.stringify(STALE_ATTR)})) return null;
+        return { title: (title?.innerText || '').trim(), text: (text.innerText || '').trim() };
+      })()
+    `,
+    EVAL_BUDGET_MS,
+    { title: "", text: "" }
+  );
+  const { title, text } = popup;
+  // Never pair a passage with another source's name.
+  const matches =
+    !title || !sourceName || title.startsWith(sourceName) || sourceName.startsWith(title);
+  return matches ? text : "";
+}
+
+/**
  * Click one citation marker and read *its* excerpt.
  *
  * WHY the wait: the old code clicked, then immediately read a global
@@ -306,10 +343,12 @@ async function readHighlight(page: Page, preferFresh: boolean): Promise<Highligh
  */
 async function extractExcerpt(
   page: Page,
-  number: number,
-  previousExcerpt: string
+  { number, sourceName }: CitationStub,
+  previousExcerpt: string,
+  batchDeadline: number
 ): Promise<string> {
   try {
+    const deadline = Math.min(Date.now() + EXCERPT_TIMEOUT_MS, batchDeadline);
     const clicked = await evaluateBounded<boolean>(
       page,
       `
@@ -319,7 +358,9 @@ async function extractExcerpt(
         // switches is recognisable as stale instead of read as this
         // citation's passage.
         document
-          .querySelectorAll(${JSON.stringify(HIGHLIGHT_SELECTOR)})
+          .querySelectorAll(${JSON.stringify(
+            `${HIGHLIGHT_SELECTOR}, ${Selectors.citations.popupText}`
+          )})
           .forEach((el) => el.setAttribute(${JSON.stringify(STALE_ATTR)}, '1'));
         for (const btn of markerButtons) {
           const text = btn.textContent || '';
@@ -333,7 +374,9 @@ async function extractExcerpt(
         return false;
       })()
     `,
-      EVAL_BUDGET_MS,
+      // As long as the citation itself: giving up on a frozen page earlier
+      // would let this click land while the next citation is being read.
+      Math.max(EVAL_BUDGET_MS, deadline - Date.now()),
       false
     );
     if (!clicked) return "";
@@ -341,10 +384,18 @@ async function extractExcerpt(
     // Tight cap: a slow source panel must not stall the answer pipeline. The
     // remaining slow cases just lose the excerpt (sourceName still goes
     // through) — never a wrong excerpt.
-    const deadline = Date.now() + EXCERPT_TIMEOUT_MS;
+    let highlightSince = 0;
     while (Date.now() < deadline) {
+      const passage = await readPopup(page, sourceName);
+      if (passage) {
+        await page.keyboard.press("Escape").catch(() => undefined);
+        return passage;
+      }
       const read = await readHighlight(page, true);
       if (read.text && (read.fresh || read.text !== previousExcerpt)) {
+        highlightSince ||= Date.now();
+      }
+      if (highlightSince && Date.now() - highlightSince >= POPUP_GRACE_MS && read.text) {
         await page.keyboard.press("Escape").catch(() => undefined);
         return read.text;
       }
@@ -393,26 +444,36 @@ function formatAnswer(answer: string, citations: Citation[], format: SourceForma
       return answer;
     }
     case "inline": {
-      let out = answer;
-      for (const c of citations) {
-        const replacement = c.sourceText
-          ? `${c.marker} (${c.sourceName}: "${truncate(c.sourceText, 200)}")`
-          : `${c.marker} (${c.sourceName})`;
-        out = out.split(c.marker).join(replacement);
-      }
-      return out;
+      // The page shows a marker as a bare number, which its text puts on a
+      // line of its own.
+      const byNumber = new Map(citations.map((c) => [String(c.number), c]));
+      return answer
+        .replace(/\n(\d+)(?=\n|$)/g, (line, number: string) => {
+          const c = byNumber.get(number);
+          if (!c) return line;
+          const excerpt =
+            c.sourceText && c.sourceText !== c.sourceName
+              ? `: "${truncate(oneLine(c.sourceText), 200)}"`
+              : "";
+          return ` ${c.marker} (${c.sourceName}${excerpt})`;
+        })
+        .replace(/\)\n([.,;:])/g, ")$1");
     }
     case "footnotes":
     default: {
       const footnotes = citations
         .map(
           (c) =>
-            `${c.marker} ${c.sourceName}${c.sourceText && c.sourceText !== c.sourceName ? ` — "${truncate(c.sourceText, 240)}"` : ""}`
+            `${c.marker} ${c.sourceName}${c.sourceText && c.sourceText !== c.sourceName ? ` — "${truncate(oneLine(c.sourceText), 240)}"` : ""}`
         )
         .join("\n");
       return `${answer}\n\nSources:\n${footnotes}`;
     }
   }
+}
+
+function oneLine(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
 }
 
 function truncate(text: string, max: number): string {

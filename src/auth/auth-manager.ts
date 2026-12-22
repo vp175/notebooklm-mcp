@@ -1,995 +1,496 @@
 /**
- * Authentication Manager for NotebookLM
+ * Google sign-in for the automated browser.
  *
- * Handles:
- * - Interactive login (headful browser for setup)
- * - Auto-login with credentials (email/password from ENV)
- * - Browser state persistence (cookies + localStorage + sessionStorage)
- * - Cookie expiry validation
- * - State expiry checks (24h file age)
- * - Hard reset for clean start
+ * The Chrome profile is the primary home of the login; `state.json` is a
+ * backup of its cookies, used to restore session cookies Chrome drops on exit
+ * and to sign in private per-process profiles.
  *
- * Based on the Python implementation from auth.py
+ * A new login always happens in a separate staging profile and replaces the
+ * current one only once it has succeeded, so a cancelled or failed login can
+ * never destroy a working one.
  */
 
-import type { BrowserContext, ElementHandle, Page } from "patchright";
+import type { BrowserContext, Page } from "patchright";
 import fs from "fs/promises";
-import { existsSync } from "fs";
 import path from "path";
-import { CONFIG, NOTEBOOKLM_AUTH_URL, isNotebookAppUrl } from "../config.js";
-import { log } from "../utils/logger.js";
 import {
-  getPreferredChannel,
-  isChannelFailure,
-  withChannel,
-} from "../browser/chromium-fallback.js";
-import {
-  humanType,
-  randomDelay,
-  realisticClick,
-  randomMouseMovement,
-} from "../utils/stealth-utils.js";
+  isProcessAlive,
+  isProfileInUse,
+  isProfileLocked,
+  launchProfile,
+} from "../browser/launch.js";
+import { CONFIG, NOTEBOOKLM_AUTH_URL, isGoogleLoginUrl, isNotebookAppUrl } from "../config.js";
+import { AuthRequiredError, ToolError, errorMessage } from "../errors.js";
 import type { ProgressCallback } from "../types.js";
+import { sleep } from "../utils/async.js";
+import { log } from "../utils/logger.js";
+import { humanType, randomDelay, realisticClick } from "../utils/stealth-utils.js";
 
-/**
- * Critical cookie names for Google authentication
- */
-const CRITICAL_COOKIE_NAMES = [
+/** Cookies that carry a Google or NotebookLM sign-in. */
+const AUTH_COOKIE_NAMES = new Set([
   "SID",
   "HSID",
-  "SSID", // Google session
+  "SSID",
   "APISID",
-  "SAPISID", // API auth
+  "SAPISID",
   "OSID",
-  "__Secure-OSID", // NotebookLM-specific
+  "__Secure-OSID",
   "__Secure-1PSID",
-  "__Secure-3PSID", // Secure variants
-];
+  "__Secure-3PSID",
+]);
+
+const MANUAL_LOGIN_TIMEOUT_MS = 10 * 60_000;
+/** How long Google may take to react to a submitted password. */
+const PASSWORD_REACTION_MS = 15_000;
+/** Minimum time between refreshes of the saved cookies during normal use. */
+const STATE_REFRESH_INTERVAL_MS = 10 * 60_000;
+
+type Cookie = Awaited<ReturnType<BrowserContext["cookies"]>>[number];
+
+/** `state.json`: Playwright's storage-state format, of which only cookies are used. */
+interface SavedState {
+  cookies: Cookie[];
+  origins: [];
+}
+
+/** A finished login that has not replaced the current one yet. */
+export interface StagedLogin {
+  profileDir: string;
+  state: SavedState;
+}
 
 export class AuthManager {
-  private stateFilePath: string;
-  private sessionFilePath: string;
+  private readonly stateFile = path.join(CONFIG.browserStateDir, "state.json");
+  private lastStateRefresh = 0;
+  /** Which content of the state file this process's browser is based on. */
+  private knownState: string | null = null;
+  /** Google refused the saved login since it last worked. */
+  private rejected = false;
 
-  constructor() {
-    this.stateFilePath = path.join(CONFIG.browserStateDir, "state.json");
-    this.sessionFilePath = path.join(CONFIG.browserStateDir, "session.json");
-  }
-
-  // ============================================================================
-  // Browser State Management
-  // ============================================================================
+  // ------------------------------------------------------------------
+  // Login state
+  // ------------------------------------------------------------------
 
   /**
-   * Save entire browser state (cookies + localStorage)
+   * Whether there is a saved login that should work: its cookies have not
+   * expired and Google has not turned it down.
    */
-  async saveBrowserState(context: BrowserContext, page?: Page): Promise<boolean> {
+  async hasSavedLogin(): Promise<boolean> {
+    if (this.rejected) return false;
+    return hasAuthCookies((await this.readState())?.cookies ?? []);
+  }
+
+  /** Whether `context` holds unexpired Google cookies. */
+  async isSignedIn(context: BrowserContext): Promise<boolean> {
+    return hasAuthCookies(await context.cookies().catch(() => []));
+  }
+
+  /** Ask NotebookLM itself, by opening its home page in a spare tab. */
+  async verifyLogin(context: BrowserContext): Promise<boolean> {
+    if (!(await this.isSignedIn(context))) return false;
+    const page = await context.newPage();
     try {
-      // Save storage state (cookies + localStorage + IndexedDB)
-      await context.storageState({ path: this.stateFilePath });
-
-      // Also save sessionStorage if page is provided
-      if (page) {
-        try {
-          const sessionStorageData: string = await page.evaluate((): string => {
-            // Properly extract sessionStorage as a plain object
-            const storage: Record<string, string> = {};
-            for (let i = 0; i < sessionStorage.length; i++) {
-              const key = sessionStorage.key(i);
-              if (key) {
-                storage[key] = sessionStorage.getItem(key) || "";
-              }
-            }
-            return JSON.stringify(storage);
-          });
-
-          await fs.writeFile(this.sessionFilePath, sessionStorageData, {
-            encoding: "utf-8",
-          });
-
-          const entries = Object.keys(JSON.parse(sessionStorageData)).length;
-          log.success(`✅ Browser state saved (incl. sessionStorage: ${entries} entries)`);
-        } catch (error) {
-          log.warning(`⚠️  State saved, but sessionStorage failed: ${error}`);
-        }
-      } else {
-        log.success("✅ Browser state saved");
-      }
-
-      return true;
-    } catch (error) {
-      log.error(`❌ Failed to save browser state: ${error}`);
-      return false;
-    }
-  }
-
-  /**
-   * Get path to saved browser state
-   */
-  getStatePath(): string | null {
-    // Synchronous check using imported existsSync
-    if (existsSync(this.stateFilePath)) {
-      return this.stateFilePath;
-    }
-    return null;
-  }
-
-  /**
-   * Get valid state path (checks expiry)
-   */
-  async getValidStatePath(): Promise<string | null> {
-    const statePath = this.getStatePath();
-    if (!statePath) {
-      return null;
-    }
-
-    if (await this.isStateExpired()) {
-      log.warning("⚠️  Saved state is expired (>24h old)");
-      log.info("💡 Run setup_auth tool to re-authenticate");
-      return null;
-    }
-
-    return statePath;
-  }
-
-  /**
-   * Load sessionStorage from file
-   */
-  async loadSessionStorage(): Promise<Record<string, string> | null> {
-    try {
-      const data = await fs.readFile(this.sessionFilePath, { encoding: "utf-8" });
-      const sessionData = JSON.parse(data);
-      log.success(`✅ Loaded sessionStorage (${Object.keys(sessionData).length} entries)`);
-      return sessionData;
-    } catch (error) {
-      log.warning(`⚠️  Failed to load sessionStorage: ${error}`);
-      return null;
-    }
-  }
-
-  // ============================================================================
-  // Cookie Validation
-  // ============================================================================
-
-  /**
-   * Validate if critical authentication cookies are still valid
-   */
-  async validateCookiesExpiry(context: BrowserContext): Promise<boolean> {
-    try {
-      const cookies = await context.cookies();
-      if (cookies.length === 0) {
-        log.warning("⚠️  No cookies found");
-        return false;
-      }
-
-      // Find critical cookies
-      const criticalCookies = cookies.filter((c) => CRITICAL_COOKIE_NAMES.includes(c.name));
-
-      if (criticalCookies.length === 0) {
-        log.warning("⚠️  No critical auth cookies found");
-        return false;
-      }
-
-      // Check expiration for each critical cookie
-      const currentTime = Date.now() / 1000;
-      const expiredCookies: string[] = [];
-
-      for (const cookie of criticalCookies) {
-        const expires = cookie.expires ?? -1;
-
-        // -1 means session cookie (valid until browser closes)
-        if (expires === -1) {
-          continue;
-        }
-
-        // Check if cookie is expired
-        if (expires < currentTime) {
-          expiredCookies.push(cookie.name);
-        }
-      }
-
-      if (expiredCookies.length > 0) {
-        log.warning(`⚠️  Expired cookies: ${expiredCookies.join(", ")}`);
-        return false;
-      }
-
-      log.success(`✅ All ${criticalCookies.length} critical cookies are valid`);
-      return true;
-    } catch (error) {
-      log.warning(`⚠️  Cookie validation failed: ${error}`);
-      return false;
-    }
-  }
-
-  /**
-   * Check if the saved state file is too old (>24 hours)
-   */
-  async isStateExpired(): Promise<boolean> {
-    try {
-      const stats = await fs.stat(this.stateFilePath);
-      const fileAgeSeconds = (Date.now() - stats.mtimeMs) / 1000;
-      const maxAgeSeconds = 24 * 60 * 60; // 24 hours
-
-      if (fileAgeSeconds > maxAgeSeconds) {
-        const hoursOld = fileAgeSeconds / 3600;
-        log.warning(`⚠️  Saved state is ${hoursOld.toFixed(1)}h old (max: 24h)`);
-        return true;
-      }
-
-      return false;
-    } catch {
-      return true; // File doesn't exist = expired
-    }
-  }
-
-  // ============================================================================
-  // Interactive Login
-  // ============================================================================
-
-  /**
-   * Perform interactive login
-   * User will see a browser window and login manually
-   *
-   * SIMPLE & RELIABLE: Just wait for URL to change to the NotebookLM app
-   * (notebook.google.com, or the legacy notebooklm.google.com redirect —
-   * see isNotebookAppUrl in config.ts).
-   */
-  async performLogin(page: Page, sendProgress?: ProgressCallback): Promise<boolean> {
-    try {
-      log.info("🌐 Opening Google login page...");
-      log.warning("📝 Please login to your Google account");
-      log.warning("⏳ Browser will close automatically once you reach NotebookLM");
-      log.info("");
-
-      // Progress: Navigating
-      await sendProgress?.("Navigating to Google login...", 3, 10);
-
-      // Navigate to Google login (redirects to NotebookLM after auth)
-      await page.goto(NOTEBOOKLM_AUTH_URL, { timeout: 60000 });
-
-      // Progress: Waiting for login
-      await sendProgress?.("Waiting for manual login (up to 10 minutes)...", 4, 10);
-
-      // Wait for user to complete login
-      log.warning("⏳ Waiting for login (up to 10 minutes)...");
-
-      const checkIntervalMs = 1000; // Check every 1 second
-      const maxAttempts = 600; // 10 minutes total
-      let lastProgressUpdate = 0;
-
-      for (let attempt = 0; attempt < maxAttempts; attempt++) {
-        try {
-          const currentUrl = page.url();
-          const elapsedSeconds = Math.floor(attempt * (checkIntervalMs / 1000));
-
-          // Send progress every 10 seconds
-          if (elapsedSeconds - lastProgressUpdate >= 10) {
-            lastProgressUpdate = elapsedSeconds;
-            const progressStep = Math.min(8, 4 + Math.floor(elapsedSeconds / 60));
-            await sendProgress?.(
-              `Waiting for login... (${elapsedSeconds}s elapsed)`,
-              progressStep,
-              10
-            );
-          }
-
-          // ✅ SIMPLE: Check if we're on NotebookLM (any path!)
-          if (isNotebookAppUrl(currentUrl)) {
-            await sendProgress?.("Login successful! NotebookLM detected!", 9, 10);
-            log.success("✅ Login successful! NotebookLM URL detected.");
-            log.success(`✅ Current URL: ${currentUrl}`);
-
-            // Short wait to ensure page is loaded
-            await page.waitForTimeout(2000);
-            return true;
-          }
-
-          // Still on accounts.google.com - log periodically
-          if (currentUrl.includes("accounts.google.com") && attempt % 30 === 0 && attempt > 0) {
-            log.warning(`⏳ Still waiting... (${elapsedSeconds}s elapsed)`);
-          }
-
-          await page.waitForTimeout(checkIntervalMs);
-        } catch {
-          await page.waitForTimeout(checkIntervalMs);
-          continue;
-        }
-      }
-
-      // Timeout reached - final check
-      const currentUrl = page.url();
-      if (isNotebookAppUrl(currentUrl)) {
-        await sendProgress?.("Login successful (detected on timeout check)!", 9, 10);
-        log.success("✅ Login successful (detected on timeout check)");
-        return true;
-      }
-
-      log.error("❌ Login verification failed - timeout reached");
-      log.warning(`Current URL: ${currentUrl}`);
-      return false;
-    } catch (error) {
-      log.error(`❌ Login failed: ${error}`);
-      return false;
-    }
-  }
-
-  // ============================================================================
-  // Auto-Login with Credentials
-  // ============================================================================
-
-  /**
-   * Attempt to authenticate using configured credentials
-   */
-  async loginWithCredentials(
-    context: BrowserContext,
-    page: Page,
-    email: string,
-    password: string
-  ): Promise<boolean> {
-    const maskedEmail = this.maskEmail(email);
-    log.warning(`🔁 Attempting automatic login for ${maskedEmail}...`);
-
-    // Log browser visibility
-    if (!CONFIG.headless) {
-      log.info("  👁️  Browser is VISIBLE for debugging");
-    } else {
-      log.info("  🙈 Browser is HEADLESS (invisible)");
-    }
-
-    log.info(`  🌐 Navigating to Google login...`);
-
-    try {
-      await page.goto(NOTEBOOKLM_AUTH_URL, {
+      await page.goto("https://notebook.google.com/", {
         waitUntil: "domcontentloaded",
         timeout: CONFIG.browserTimeout,
       });
-      log.success(`  ✅ Page loaded: ${page.url().slice(0, 80)}...`);
+      const accepted = isNotebookAppUrl(page.url());
+      if (accepted) await this.refreshSavedState(context);
+      else this.rejected = true;
+      return accepted;
+    } catch (error) {
+      log.warning(`⚠️  Could not verify the login: ${errorMessage(error)}`);
+      return false;
+    } finally {
+      await page.close().catch(() => undefined);
+    }
+  }
+
+  /**
+   * Add saved cookies the context lacks. Cookies it already has are newer than
+   * the backup (Google rotates them), so they are never overwritten.
+   */
+  async restoreCookies(context: BrowserContext): Promise<number> {
+    this.knownState = await this.stateVersion();
+    const saved = (await this.readState())?.cookies.filter(isUnexpired) ?? [];
+    if (saved.length === 0) return 0;
+    try {
+      const present = new Set((await context.cookies()).map(cookieKey));
+      const missing = saved.filter((c) => !present.has(cookieKey(c)));
+      if (missing.length > 0) {
+        await context.addCookies(missing);
+        log.info(`🔑 Restored ${missing.length} saved cookies`);
+      }
+      return missing.length;
+    } catch (error) {
+      log.warning(`⚠️  Could not restore saved cookies: ${errorMessage(error)}`);
+      return 0;
+    }
+  }
+
+  /** Note that the login works and keep its backup current. Throttled; never throws. */
+  async refreshSavedState(context: BrowserContext, force = false): Promise<void> {
+    this.rejected = false;
+    if (!force && Date.now() - this.lastStateRefresh < STATE_REFRESH_INTERVAL_MS) return;
+    try {
+      if (!force && (await this.stateVersion()) !== this.knownState) {
+        // Another server process has saved a login since our browser started,
+        // perhaps for another account. Ours is not newer.
+        this.lastStateRefresh = Date.now();
+        return;
+      }
+      const state = await captureState(context);
+      if (!hasAuthCookies(state.cookies)) return;
+      this.lastStateRefresh = Date.now();
+      await this.writeState(state);
+    } catch (error) {
+      log.warning(`⚠️  Could not refresh the saved login: ${errorMessage(error)}`);
+    }
+  }
+
+  private async readState(): Promise<SavedState | null> {
+    try {
+      const parsed = JSON.parse(await fs.readFile(this.stateFile, "utf-8")) as SavedState;
+      return Array.isArray(parsed.cookies) ? parsed : null;
     } catch {
-      log.warning(`  ⚠️  Page load timeout (continuing anyway)`);
-    }
-
-    const deadline = Date.now() + CONFIG.autoLoginTimeoutMs;
-    log.info(`  ⏰ Auto-login timeout: ${CONFIG.autoLoginTimeoutMs / 1000}s`);
-
-    // Already on NotebookLM?
-    log.info("  🔍 Checking if already authenticated...");
-    if (await this.waitForNotebook(page, CONFIG.autoLoginTimeoutMs)) {
-      log.success("✅ Already authenticated");
-      await this.saveBrowserState(context, page);
-      return true;
-    }
-
-    log.warning("  ❌ Not authenticated yet, proceeding with login...");
-
-    // Handle possible account chooser
-    log.info("  🔍 Checking for account chooser...");
-    if (await this.handleAccountChooser(page, email)) {
-      log.success("  ✅ Account selected from chooser");
-      if (await this.waitForNotebook(page, CONFIG.autoLoginTimeoutMs)) {
-        log.success("✅ Automatic login successful");
-        await this.saveBrowserState(context, page);
-        return true;
-      }
-    }
-
-    // Email step
-    log.info("  📧 Entering email address...");
-    if (!(await this.fillIdentifier(page, email))) {
-      if (await this.waitForNotebook(page, CONFIG.autoLoginTimeoutMs)) {
-        log.success("✅ Automatic login successful");
-        await this.saveBrowserState(context, page);
-        return true;
-      }
-      log.warning("⚠️  Email input not detected");
-    }
-
-    // Password step (wait until visible)
-    let waitAttempts = 0;
-    log.warning("  ⏳ Waiting for password page to load...");
-
-    while (Date.now() < deadline && !(await this.fillPassword(page, password))) {
-      waitAttempts++;
-
-      // Log every 10 seconds (20 attempts * 0.5s)
-      if (waitAttempts % 20 === 0) {
-        const secondsWaited = waitAttempts * 0.5;
-        const secondsRemaining = (deadline - Date.now()) / 1000;
-        log.warning(
-          `  ⏳ Still waiting for password field... (${secondsWaited}s elapsed, ${secondsRemaining.toFixed(0)}s remaining)`
-        );
-        log.info(`  📍 Current URL: ${page.url().slice(0, 100)}`);
-      }
-
-      if (page.url().includes("challenge")) {
-        log.warning("⚠️  Additional verification required (Google challenge page).");
-        return false;
-      }
-      await page.waitForTimeout(500);
-    }
-
-    // Wait for Google redirect after login
-    log.info("  🔄 Waiting for Google redirect to NotebookLM...");
-
-    if (await this.waitForRedirectAfterLogin(page, deadline)) {
-      log.success("✅ Automatic login successful");
-      await this.saveBrowserState(context, page);
-      return true;
-    }
-
-    // Login failed - diagnose
-    log.error("❌ Automatic login timed out");
-
-    // Take screenshot for debugging
-    try {
-      const screenshotPath = path.join(CONFIG.dataDir, `login_failed_${Date.now()}.png`);
-      await page.screenshot({ path: screenshotPath });
-      log.info(`  📸 Screenshot saved: ${screenshotPath}`);
-    } catch (error) {
-      log.warning(`  ⚠️  Could not save screenshot: ${error}`);
-    }
-
-    // Diagnose specific failure reason
-    const currentUrl = page.url();
-    log.warning("  🔍 Diagnosing failure...");
-
-    if (currentUrl.includes("accounts.google.com")) {
-      if (currentUrl.includes("/signin/identifier")) {
-        log.error("  ❌ Still on email page - email input might have failed");
-        log.info("  💡 Check if email is correct in .env");
-      } else if (currentUrl.includes("/challenge")) {
-        log.error("  ❌ Google requires additional verification (2FA, CAPTCHA, suspicious login)");
-        log.info("  💡 Try logging in manually first: use setup_auth tool");
-      } else if (currentUrl.includes("/pwd") || currentUrl.includes("/password")) {
-        log.error("  ❌ Still on password page - password input might have failed");
-        log.info("  💡 Check if password is correct in .env");
-      } else {
-        log.error(`  ❌ Stuck on Google accounts page: ${currentUrl.slice(0, 80)}...`);
-      }
-    } else if (isNotebookAppUrl(currentUrl)) {
-      log.warning("  ⚠️  Reached NotebookLM but couldn't detect successful login");
-      log.info("  💡 This might be a timing issue - try again");
-    } else {
-      log.error(`  ❌ Unexpected page: ${currentUrl.slice(0, 80)}...`);
-    }
-
-    return false;
-  }
-
-  // ============================================================================
-  // Helper Methods
-  // ============================================================================
-
-  /**
-   * Wait for Google to redirect to NotebookLM after successful login (SIMPLE & RELIABLE)
-   *
-   * Just checks if URL changes to the NotebookLM app - no complex UI element searching!
-   * Matches the simplified approach used in performLogin().
-   */
-  private async waitForRedirectAfterLogin(page: Page, deadline: number): Promise<boolean> {
-    log.info("    ⏳ Waiting for redirect to NotebookLM...");
-
-    while (Date.now() < deadline) {
-      try {
-        const currentUrl = page.url();
-
-        // Simple check: Are we on NotebookLM?
-        if (isNotebookAppUrl(currentUrl)) {
-          log.success("    ✅ NotebookLM URL detected!");
-          // Short wait to ensure page is loaded
-          await page.waitForTimeout(2000);
-          return true;
-        }
-      } catch {
-        // Ignore errors
-      }
-
-      await page.waitForTimeout(500);
-    }
-
-    log.error("    ❌ Redirect timeout - NotebookLM URL not reached");
-    return false;
-  }
-
-  /**
-   * Wait for NotebookLM to load (SIMPLE & RELIABLE)
-   *
-   * Just checks if URL is on the NotebookLM app - no complex UI element searching!
-   * Matches the simplified approach used in performLogin().
-   */
-  private async waitForNotebook(page: Page, timeoutMs: number): Promise<boolean> {
-    const endTime = Date.now() + timeoutMs;
-
-    while (Date.now() < endTime) {
-      try {
-        const currentUrl = page.url();
-
-        // Simple check: Are we on NotebookLM?
-        if (isNotebookAppUrl(currentUrl)) {
-          log.success("  ✅ NotebookLM URL detected");
-          return true;
-        }
-      } catch {
-        // Ignore errors
-      }
-
-      await page.waitForTimeout(1000);
-    }
-
-    return false;
-  }
-
-  /**
-   * Handle possible account chooser
-   */
-  private async handleAccountChooser(page: Page, email: string): Promise<boolean> {
-    try {
-      const chooser = await page.$$("div[data-identifier], li[data-identifier]");
-
-      if (chooser.length > 0) {
-        for (const item of chooser) {
-          const identifier = (await item.getAttribute("data-identifier"))?.toLowerCase() || "";
-          if (identifier === email.toLowerCase()) {
-            await item.click();
-            await randomDelay(150, 320);
-            await page.waitForTimeout(500);
-            return true;
-          }
-        }
-
-        // Click "Use another account"
-        await this.clickText(page, [
-          "Use another account",
-          "Weiteres Konto hinzufügen",
-          "Anderes Konto verwenden",
-        ]);
-        await randomDelay(150, 320);
-        return false;
-      }
-
-      return false;
-    } catch {
-      return false;
+      return null;
     }
   }
 
-  /**
-   * Fill email identifier field with human-like typing
-   */
-  private async fillIdentifier(page: Page, email: string): Promise<boolean> {
-    log.info("    📧 Looking for email field...");
-
-    const emailSelectors = [
-      "input#identifierId",
-      "input[name='identifier']",
-      "input[type='email']",
-    ];
-
-    let emailSelector: string | null = null;
-    let emailField: ElementHandle<Element> | null = null;
-
-    for (const selector of emailSelectors) {
-      try {
-        const candidate = await page.waitForSelector(selector, {
-          state: "attached",
-          timeout: 3000,
-        });
-        if (!candidate) continue;
-
-        try {
-          if (!(await candidate.isVisible())) {
-            continue; // Hidden field
-          }
-        } catch {
-          continue;
-        }
-
-        emailField = candidate;
-        emailSelector = selector;
-        log.success(`    ✅ Email field visible: ${selector}`);
-        break;
-      } catch {
-        continue;
-      }
-    }
-
-    if (!emailField || !emailSelector) {
-      log.warning("    ℹ️  No visible email field found (likely pre-filled)");
-      log.info(`    📍 Current URL: ${page.url().slice(0, 100)}`);
-      return false;
-    }
-
-    // Human-like mouse movement to field
-    try {
-      const box = await emailField.boundingBox();
-      if (box) {
-        const targetX = box.x + box.width / 2;
-        const targetY = box.y + box.height / 2;
-        await randomMouseMovement(page, targetX, targetY);
-        await randomDelay(200, 500);
-      }
-    } catch {
-      // Ignore errors
-    }
-
-    // Click to focus
-    try {
-      await realisticClick(page, emailSelector, false);
-    } catch (error) {
-      log.warning(`    ⚠️  Could not click email field (${error}); trying direct focus`);
-      try {
-        await emailField.focus();
-      } catch {
-        log.error("    ❌ Failed to focus email field");
-        return false;
-      }
-    }
-
-    // ✅ FASTER: Programmer typing speed (90-120 WPM from config)
-    log.info(`    ⌨️  Typing email: ${this.maskEmail(email)}`);
-    try {
-      const wpm =
-        CONFIG.typingWpmMin +
-        Math.floor(Math.random() * (CONFIG.typingWpmMax - CONFIG.typingWpmMin + 1));
-      await humanType(page, emailSelector, email, { wpm, withTypos: false });
-      log.success("    ✅ Email typed successfully");
-    } catch (error) {
-      log.error(`    ❌ Typing failed: ${error}`);
-      try {
-        await page.fill(emailSelector, email);
-        log.success("    ✅ Filled email using fallback");
-      } catch {
-        return false;
-      }
-    }
-
-    // Human "thinking" pause before clicking Next
-    await randomDelay(400, 1200);
-
-    // Click Next button
-    log.info("    🔘 Looking for Next button...");
-
-    const nextSelectors = [
-      "button:has-text('Next')",
-      "button:has-text('Weiter')",
-      "#identifierNext",
-    ];
-
-    let nextClicked = false;
-    for (const selector of nextSelectors) {
-      try {
-        const button = await page.locator(selector);
-        if ((await button.count()) > 0) {
-          await realisticClick(page, selector, true);
-          log.success(`    ✅ Next button clicked: ${selector}`);
-          nextClicked = true;
-          break;
-        }
-      } catch {
-        continue;
-      }
-    }
-
-    if (!nextClicked) {
-      log.warning("    ⚠️  Button not found, pressing Enter");
-      await emailField.press("Enter");
-    }
-
-    // Variable delay
-    await randomDelay(800, 1500);
-    log.success("    ✅ Email step complete");
-    return true;
+  private async writeState(state: SavedState): Promise<void> {
+    await fs.mkdir(path.dirname(this.stateFile), { recursive: true, mode: 0o700 });
+    const tmp = `${this.stateFile}.tmp-${process.pid}`;
+    await fs.writeFile(tmp, JSON.stringify(state), { encoding: "utf-8", mode: 0o600 });
+    await fs.rename(tmp, this.stateFile);
+    this.knownState = await this.stateVersion();
   }
 
-  /**
-   * Fill password field with human-like typing
-   */
-  private async fillPassword(page: Page, password: string): Promise<boolean> {
-    log.info("    🔐 Looking for password field...");
-
-    const passwordSelectors = ["input[name='Passwd']", "input[type='password']"];
-
-    let passwordSelector: string | null = null;
-    let passwordField: ElementHandle<Element> | null = null;
-
-    for (const selector of passwordSelectors) {
-      try {
-        passwordField = await page.$(selector);
-        if (passwordField) {
-          passwordSelector = selector;
-          log.success(`    ✅ Password field found: ${selector}`);
-          break;
-        }
-      } catch {
-        continue;
-      }
-    }
-
-    if (!passwordField) {
-      // Not found yet, but don't fail - this is called in a loop
-      return false;
-    }
-
-    // Human-like mouse movement to field
-    try {
-      const box = await passwordField.boundingBox();
-      if (box) {
-        const targetX = box.x + box.width / 2;
-        const targetY = box.y + box.height / 2;
-        await randomMouseMovement(page, targetX, targetY);
-        await randomDelay(300, 700);
-      }
-    } catch {
-      // Ignore errors
-    }
-
-    // Click to focus
-    if (passwordSelector) {
-      await realisticClick(page, passwordSelector, false);
-    }
-
-    // ✅ FASTER: Programmer typing speed (90-120 WPM from config)
-    log.info("    ⌨️  Typing password...");
-    try {
-      const wpm =
-        CONFIG.typingWpmMin +
-        Math.floor(Math.random() * (CONFIG.typingWpmMax - CONFIG.typingWpmMin + 1));
-      if (passwordSelector) {
-        await humanType(page, passwordSelector, password, { wpm, withTypos: false });
-      }
-      log.success("    ✅ Password typed successfully");
-    } catch (error) {
-      log.error(`    ❌ Typing failed: ${error}`);
-      return false;
-    }
-
-    // Human "review" pause before submitting password
-    await randomDelay(300, 1000);
-
-    // Click Next button
-    log.info("    🔘 Looking for Next button...");
-
-    const pwdNextSelectors = [
-      "button:has-text('Next')",
-      "button:has-text('Weiter')",
-      "#passwordNext",
-    ];
-
-    let pwdNextClicked = false;
-    for (const selector of pwdNextSelectors) {
-      try {
-        const button = await page.locator(selector);
-        if ((await button.count()) > 0) {
-          await realisticClick(page, selector, true);
-          log.success(`    ✅ Next button clicked: ${selector}`);
-          pwdNextClicked = true;
-          break;
-        }
-      } catch {
-        continue;
-      }
-    }
-
-    if (!pwdNextClicked) {
-      log.warning("    ⚠️  Button not found, pressing Enter");
-      await passwordField.press("Enter");
-    }
-
-    // Variable delay
-    await randomDelay(800, 1500);
-    log.success("    ✅ Password step complete");
-    return true;
+  private async stateVersion(): Promise<string | null> {
+    const stat = await fs.stat(this.stateFile).catch(() => null);
+    return stat && `${stat.mtimeMs}:${stat.size}:${stat.ino}`;
   }
 
-  /**
-   * Click text element
-   */
-  private async clickText(page: Page, texts: string[]): Promise<boolean> {
-    for (const text of texts) {
-      const selector = `text="${text}"`;
-      try {
-        const locator = page.locator(selector);
-        if ((await locator.count()) > 0) {
-          await realisticClick(page, selector, true);
-          await randomDelay(120, 260);
-          return true;
-        }
-      } catch {
-        continue;
-      }
-    }
-    return false;
-  }
+  // ------------------------------------------------------------------
+  // Interactive login
+  // ------------------------------------------------------------------
 
   /**
-   * Mask email for logging
+   * Open a fresh browser window and wait for the user to sign in. The current
+   * login is untouched; pass the result to {@link promote} to switch to it.
    */
-  private maskEmail(email: string): string {
-    if (!email.includes("@")) {
-      return "***";
-    }
-    const [name, domain] = email.split("@");
-    if (name.length <= 2) {
-      return `${"*".repeat(name.length)}@${domain}`;
-    }
-    return `${name[0]}${"*".repeat(name.length - 2)}${name[name.length - 1]}@${domain}`;
-  }
-
-  // ============================================================================
-  // Additional Helper Methods
-  // ============================================================================
-
-  /**
-   * Load authentication state from a specific file path
-   */
-  async loadAuthState(context: BrowserContext, statePath: string): Promise<boolean> {
+  async loginInStaging(options: {
+    visible: boolean;
+    progress: ProgressCallback;
+    signal?: AbortSignal;
+  }): Promise<StagedLogin> {
+    const { visible, progress, signal } = options;
+    const profileDir = `${CONFIG.chromeProfileDir}.login-${process.pid}-${Date.now()}`;
+    let context: BrowserContext | null = null;
     try {
-      // Read state.json
-      const stateData = await fs.readFile(statePath, { encoding: "utf-8" });
-      const state = JSON.parse(stateData);
-
-      // Add cookies to context
-      if (state.cookies) {
-        await context.addCookies(state.cookies);
-        log.success(`✅ Loaded ${state.cookies.length} cookies from ${statePath}`);
-        return true;
+      signal?.throwIfAborted();
+      await progress("Opening a browser window for the Google sign-in...");
+      context = await launchProfile(profileDir, !visible);
+      const page = context.pages()[0] ?? (await context.newPage());
+      await page.goto(NOTEBOOKLM_AUTH_URL, { timeout: 60_000 });
+      await this.waitForManualLogin(page, progress, signal);
+      await progress("Signed in. Saving the login...");
+      const state = await captureState(context);
+      if (!hasAuthCookies(state.cookies)) {
+        throw loginFailed("NotebookLM opened, but Google set no sign-in cookies");
       }
-
-      log.warning(`⚠️  No cookies found in state file`);
-      return false;
-    } catch (error) {
-      log.error(`❌ Failed to load auth state: ${error}`);
-      return false;
-    }
-  }
-
-  /**
-   * Perform interactive setup (for setup_auth tool)
-   * Opens a PERSISTENT browser for manual login
-   *
-   * CRITICAL: Uses the SAME persistent context as runtime!
-   * This ensures cookies are automatically saved to the Chrome profile.
-   *
-   * Benefits over temporary browser:
-   * - Session cookies persist correctly (Playwright bug workaround)
-   * - Same fingerprint as runtime
-   * - No need for addCookies() workarounds
-   * - Automatic cookie persistence via Chrome profile
-   *
-   * @param sendProgress Optional progress callback
-   * @param overrideHeadless Optional override for headless mode (true = visible, false = headless)
-   *                         If not provided, defaults to true (visible) for setup
-   */
-  async performSetup(
-    sendProgress?: ProgressCallback,
-    overrideHeadless?: boolean
-  ): Promise<boolean> {
-    const { chromium } = await import("patchright");
-
-    // Determine headless mode: override or default to true (visible for setup)
-    // overrideHeadless contains show_browser value (true = show, false = hide)
-    const shouldShowBrowser = overrideHeadless !== undefined ? overrideHeadless : true;
-
-    try {
-      // CRITICAL: Clear ALL old auth data FIRST (for account switching)
-      log.info("🔄 Preparing for new account authentication...");
-      await sendProgress?.("Clearing old authentication data...", 1, 10);
-      await this.clearAllAuthData();
-
-      log.info("🚀 Launching persistent browser for interactive setup...");
-      log.info(`  📍 Profile: ${CONFIG.chromeProfileDir}`);
-      await sendProgress?.("Launching persistent browser...", 2, 10);
-
-      // ✅ CRITICAL FIX: Use launchPersistentContext (same as runtime!)
-      // This ensures session cookies persist correctly. Channel selection +
-      // fallback shared with the runtime context manager (issues #13, #19).
-      const baseLaunchOptions = {
-        headless: !shouldShowBrowser,
-        viewport: CONFIG.viewport,
-        locale: "en-US",
-        timezoneId: "Europe/Berlin",
-        args: [
-          "--disable-blink-features=AutomationControlled",
-          "--disable-dev-shm-usage",
-          "--no-first-run",
-          "--no-default-browser-check",
-        ],
-      };
-      const preferred = getPreferredChannel();
-      let context: BrowserContext;
-      try {
-        context = await chromium.launchPersistentContext(
-          CONFIG.chromeProfileDir,
-          withChannel(baseLaunchOptions, preferred)
-        );
-      } catch (err) {
-        if (preferred === "chrome" && isChannelFailure(err)) {
-          log.warning("⚠️  System Chrome failed to launch — falling back to bundled Chromium.");
-          context = await chromium.launchPersistentContext(
-            CONFIG.chromeProfileDir,
-            withChannel(baseLaunchOptions, "chromium")
-          );
-        } else {
-          throw err;
-        }
-      }
-
-      // Get or create a page
-      const pages = context.pages();
-      const page = pages.length > 0 ? pages[0] : await context.newPage();
-
-      // Perform login with progress updates
-      const loginSuccess = await this.performLogin(page, sendProgress);
-
-      if (loginSuccess) {
-        // ✅ Save browser state to state.json (for validation & backup)
-        // Chrome ALSO saves everything to the persistent profile automatically!
-        await sendProgress?.("Saving authentication state...", 9, 10);
-        await this.saveBrowserState(context, page);
-        log.success("✅ Setup complete - authentication saved to:");
-        log.success(`  📄 State file: ${this.stateFilePath}`);
-        log.success(`  📁 Chrome profile: ${CONFIG.chromeProfileDir}`);
-        log.info("💡 Session cookies will now persist across restarts!");
-      }
-
-      // Close persistent context
       await context.close();
-
-      return loginSuccess;
+      return { profileDir, state };
     } catch (error) {
-      log.error(`❌ Setup failed: ${error}`);
-      return false;
+      await context?.close().catch(() => undefined);
+      await this.discard({ profileDir });
+      signal?.throwIfAborted();
+      throw error instanceof ToolError ? error : loginFailed(errorMessage(error), error);
     }
   }
 
-  // ============================================================================
-  // Cleanup
-  // ============================================================================
+  private async waitForManualLogin(
+    page: Page,
+    progress: ProgressCallback,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const startedAt = Date.now();
+    let reportedAt = startedAt;
+    while (Date.now() - startedAt < MANUAL_LOGIN_TIMEOUT_MS) {
+      if (page.isClosed()) {
+        throw loginFailed("the browser window was closed before the sign-in finished");
+      }
+      if (isNotebookAppUrl(page.url())) {
+        // Let the redirect chain finish setting its cookies.
+        await sleep(2_000, signal);
+        return;
+      }
+      if (Date.now() - reportedAt >= 10_000) {
+        reportedAt = Date.now();
+        const seconds = Math.round((reportedAt - startedAt) / 1000);
+        await progress(`Waiting for you to sign in (${seconds}s of up to 600s)...`);
+      }
+      await sleep(1_000, signal);
+    }
+    throw loginFailed("nobody signed in within 10 minutes");
+  }
 
   /**
-   * Clear ALL authentication data for account switching
-   *
-   * CRITICAL: This deletes EVERYTHING to ensure only ONE account is active:
-   * - All state.json files (cookies, localStorage)
-   * - sessionStorage files
-   * - Chrome profile directory (browser fingerprint, cache, etc.)
-   *
-   * Use this BEFORE authenticating a new account!
+   * Fail if another program has the Chrome profile open. Replacing the profile
+   * under it would leave two logins mixed up. `graceMs` allows a browser that
+   * was just closed to exit.
    */
-  async clearAllAuthData(): Promise<void> {
-    log.warning("🗑️  Clearing ALL authentication data for account switch...");
-
-    let deletedCount = 0;
-
-    // 1. Delete all state files in browser_state_dir
-    try {
-      const files = await fs.readdir(CONFIG.browserStateDir);
-      for (const file of files) {
-        if (file.endsWith(".json")) {
-          await fs.unlink(path.join(CONFIG.browserStateDir, file));
-          log.info(`  ✅ Deleted: ${file}`);
-          deletedCount++;
-        }
+  async assertProfileFree(graceMs = 0): Promise<void> {
+    const deadline = Date.now() + graceMs;
+    while (await isProfileLocked(CONFIG.chromeProfileDir)) {
+      if (Date.now() >= deadline) {
+        throw new ToolError(
+          "BUSY",
+          "Another program, probably a second MCP client, has this server's Chrome profile open",
+          {
+            retryable: true,
+            nextStep: "Ask the user to close the other MCP clients using NotebookLM, then retry.",
+          }
+        );
       }
-    } catch (error) {
-      log.warning(`  ⚠️  Could not delete state files: ${error}`);
-    }
-
-    // 2. Delete Chrome profile (THE KEY for account switching!)
-    // This removes ALL browser data: cookies, cache, fingerprint, etc.
-    try {
-      const chromeProfileDir = CONFIG.chromeProfileDir;
-      if (existsSync(chromeProfileDir)) {
-        await fs.rm(chromeProfileDir, { recursive: true, force: true });
-        log.success(`  ✅ Deleted Chrome profile: ${chromeProfileDir}`);
-        deletedCount++;
-      }
-    } catch (error) {
-      log.warning(`  ⚠️  Could not delete Chrome profile: ${error}`);
-    }
-
-    if (deletedCount === 0) {
-      log.info("  ℹ️  No old auth data found (already clean)");
-    } else {
-      log.success(`✅ All auth data cleared (${deletedCount} items) - ready for new account!`);
+      await sleep(250);
     }
   }
+
+  /**
+   * Tidy up after a process that was killed while signing in: put the previous
+   * profile back if its replacement never arrived, and delete the leftovers,
+   * which can hold login cookies.
+   */
+  async recoverInterruptedLogin(): Promise<void> {
+    const current = CONFIG.chromeProfileDir;
+    const parent = path.dirname(current);
+    const names = await fs.readdir(parent).catch(() => [] as string[]);
+    for (const name of names) {
+      if (!name.startsWith(`${path.basename(current)}.`)) continue;
+      const match = /\.(login|previous)-(\d+)-\d+$/.exec(name);
+      if (!match || isProcessAlive(Number(match[2]))) continue;
+      const leftover = path.join(parent, name);
+      const hasCurrent = await fs.stat(current).then(
+        () => true,
+        () => false
+      );
+      if (match[1] === "previous" && !hasCurrent) {
+        log.warning("♻️  Restoring the Chrome profile after an interrupted sign-in");
+        await fs.rename(leftover, current).catch(() => undefined);
+      } else {
+        await fs.rm(leftover, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
+  }
+
+  /**
+   * Make a staged login the current one. The browser using the current profile
+   * must be closed. If the swap fails, the previous login is put back.
+   */
+  async promote(login: StagedLogin): Promise<void> {
+    const current = CONFIG.chromeProfileDir;
+    const previous = `${current}.previous-${process.pid}-${Date.now()}`;
+    let hadPrevious = false;
+    try {
+      await this.assertProfileFree(5_000);
+      hadPrevious = await rename(current, previous);
+      await fs.mkdir(path.dirname(current), { recursive: true });
+      await fs.rename(login.profileDir, current);
+      await this.writeState(login.state);
+      this.lastStateRefresh = Date.now();
+      this.rejected = false;
+      // Written by older versions; it would belong to the previous account.
+      await fs.rm(path.join(CONFIG.browserStateDir, "session.json"), { force: true });
+    } catch (error) {
+      if (hadPrevious) {
+        await fs.rm(current, { recursive: true, force: true }).catch(() => undefined);
+        await rename(previous, current).catch(() => undefined);
+      }
+      await this.discard(login);
+      if (error instanceof ToolError) throw error;
+      throw loginFailed(`the new login could not be saved: ${errorMessage(error)}`, error);
+    }
+    if (hadPrevious) await fs.rm(previous, { recursive: true, force: true }).catch(() => undefined);
+    log.success("✅ Login saved");
+  }
+
+  /** Delete a staged login that will not be used. */
+  async discard(login: Pick<StagedLogin, "profileDir">): Promise<void> {
+    await fs.rm(login.profileDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+
+  // ------------------------------------------------------------------
+  // Automatic login (LOGIN_EMAIL / LOGIN_PASSWORD)
+  // ------------------------------------------------------------------
+
+  /** Sign in a tab Google redirected to its login page, if that can be automated. */
+  async signIn(page: Page, progress: ProgressCallback, signal?: AbortSignal): Promise<void> {
+    this.rejected = true;
+    if (!CONFIG.autoLoginEnabled) throw new AuthRequiredError();
+    await progress("Signing in to Google...");
+    await this.loginWithCredentials(page, signal);
+  }
+
+  /**
+   * Sign `page` in with the configured credentials. Each pass acts on whatever
+   * page Google is showing, so skipped or repeated steps need no special case.
+   */
+  async loginWithCredentials(page: Page, signal?: AbortSignal): Promise<void> {
+    const { loginEmail: email, loginPassword: password } = CONFIG;
+    if (!email || !password) {
+      throw loginFailed("automatic login is enabled but LOGIN_EMAIL or LOGIN_PASSWORD is not set");
+    }
+    log.info("🤖 Signing in with the configured credentials...");
+    const deadline = Date.now() + CONFIG.autoLoginTimeoutMs;
+    await page
+      .goto(NOTEBOOKLM_AUTH_URL, { waitUntil: "domcontentloaded", timeout: CONFIG.browserTimeout })
+      .catch((error) => log.warning(`⚠️  Slow sign-in page: ${errorMessage(error)}`));
+
+    let emailSent = false;
+    let passwordSentAt = 0;
+    while (Date.now() < deadline) {
+      const url = page.url();
+      if (isNotebookAppUrl(url)) {
+        await sleep(1_500, signal);
+        await this.refreshSavedState(page.context(), true);
+        log.success("✅ Automatic login succeeded");
+        return;
+      }
+      // `/challenge/pwd` is the ordinary password page; every other challenge
+      // (2-step verification, CAPTCHA, phone prompt) needs a person.
+      if (/\/challenge\/(?!pwd)/.test(url)) {
+        throw loginFailed("Google asks for extra verification, which only the user can complete");
+      }
+
+      const passwordField = await firstVisible(page, [
+        "input[name='Passwd']",
+        "input[type='password']",
+      ]);
+      if (passwordField && passwordSentAt === 0) {
+        await fillAndSubmit(page, passwordField, password, "#passwordNext");
+        passwordSentAt = Date.now();
+      } else if (passwordField && Date.now() - passwordSentAt > PASSWORD_REACTION_MS) {
+        throw loginFailed("Google did not accept the configured password");
+      } else if (!passwordField && !emailSent) {
+        const emailField = await firstVisible(page, [
+          "input#identifierId",
+          "input[name='identifier']",
+          "input[type='email']",
+        ]);
+        if (emailField) {
+          await fillAndSubmit(page, emailField, email, "#identifierNext");
+          emailSent = true;
+        } else {
+          await chooseAccount(page, email);
+        }
+      }
+      await sleep(500, signal);
+    }
+    throw loginFailed(
+      `the sign-in did not finish within ${Math.round(CONFIG.autoLoginTimeoutMs / 1000)}s ` +
+        `(stopped at ${isGoogleLoginUrl(page.url()) ? "Google's sign-in page" : "an unexpected page"})`
+    );
+  }
+}
+
+// --------------------------------------------------------------------
+// Helpers
+// --------------------------------------------------------------------
+
+function loginFailed(reason: string, cause?: unknown): ToolError {
+  const inUse = cause !== undefined && isProfileInUse(cause);
+  return new ToolError("AUTH_FAILED", `Sign-in failed: ${reason}`, {
+    cause,
+    retryable: true,
+    nextStep: inUse
+      ? "Close other programs using this Chrome profile, then call `setup_auth` again."
+      : "Tell the user why it failed, then call `setup_auth` when they are ready to try again. " +
+        "Any previous login is still in place.",
+  });
+}
+
+async function captureState(context: BrowserContext): Promise<SavedState> {
+  return { cookies: await context.cookies(), origins: [] };
+}
+
+function isUnexpired(cookie: Pick<Cookie, "expires">): boolean {
+  // -1 (or absent) marks a session cookie.
+  return (cookie.expires ?? -1) === -1 || cookie.expires > Date.now() / 1000;
+}
+
+function hasAuthCookies(cookies: readonly Cookie[]): boolean {
+  return cookies.some(
+    (c) =>
+      AUTH_COOKIE_NAMES.has(c.name) && /(^|\.)google\.com$/.test(c.domain ?? "") && isUnexpired(c)
+  );
+}
+
+function cookieKey(c: Pick<Cookie, "name" | "domain" | "path">): string {
+  return `${c.name}\n${c.domain}\n${c.path}`;
+}
+
+/** Rename, reporting `false` when there is nothing at `from`. */
+async function rename(from: string, to: string): Promise<boolean> {
+  try {
+    await fs.rename(from, to);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw loginFailed(
+      `the current Chrome profile is locked, probably by another running program ` +
+        `(${errorMessage(error)})`,
+      error
+    );
+  }
+}
+
+async function firstVisible(page: Page, selectors: readonly string[]): Promise<string | null> {
+  for (const selector of selectors) {
+    const visible = await page
+      .locator(selector)
+      .first()
+      .isVisible()
+      .catch(() => false);
+    if (visible) return selector;
+  }
+  return null;
+}
+
+async function fillAndSubmit(
+  page: Page,
+  field: string,
+  value: string,
+  nextButton: string
+): Promise<void> {
+  await humanType(page, field, value);
+  await randomDelay(300, 900);
+  const next = await firstVisible(page, [
+    nextButton,
+    "button:has-text('Next')",
+    "button:has-text('Weiter')",
+  ]);
+  if (next) await realisticClick(page, next);
+  else await page.press(field, "Enter");
+  await randomDelay(800, 1_500);
+}
+
+/** Pick `email` in Google's account chooser, or go on to "another account". */
+async function chooseAccount(page: Page, email: string): Promise<void> {
+  const accounts = page.locator("div[data-identifier], li[data-identifier]");
+  const count = await accounts.count().catch(() => 0);
+  if (count === 0) return;
+  for (let i = 0; i < count; i++) {
+    const account = accounts.nth(i);
+    const identifier = await account.getAttribute("data-identifier").catch(() => null);
+    if (identifier?.toLowerCase() === email.toLowerCase()) {
+      await account.click().catch(() => undefined);
+      return;
+    }
+  }
+  const other = await firstVisible(page, [
+    'text="Use another account"',
+    'text="Weiteres Konto hinzufügen"',
+    'text="Anderes Konto verwenden"',
+  ]);
+  if (other) await realisticClick(page, other);
 }

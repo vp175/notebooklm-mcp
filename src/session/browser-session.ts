@@ -1,888 +1,196 @@
 /**
- * Browser Session
+ * One browser tab on one NotebookLM notebook.
  *
- * Represents a single browser session for NotebookLM interactions.
- *
- * Features:
- * - Human-like question typing
- * - Streaming response detection
- * - Auto-login on session expiry
- * - Session activity tracking
- * - Chat history reset
- *
- * Based on the Python implementation from browser_session.py
+ * A tab can only do one thing at a time, so every operation runs under the
+ * session's lock; concurrent calls on the same session queue up. Each
+ * operation starts by making sure the tab is open and signed in, and is
+ * retried once if the tab or browser dies underneath it.
  */
 
-import type { BrowserContext, Page } from "patchright";
-import type { SharedContextManager } from "./shared-context-manager.js";
+import type { Page } from "patchright";
 import type { AuthManager } from "../auth/auth-manager.js";
-import { humanType, randomDelay } from "../utils/stealth-utils.js";
-import { snapshotAllResponses } from "../utils/page-utils.js";
+import { isRecoverable } from "../browser/watchdog.js";
+import { CONFIG, isGoogleLoginUrl } from "../config.js";
+import { AuthRequiredError, RateLimitError, ToolError, errorMessage } from "../errors.js";
+import { extractNotebookId } from "../library/notebook-library.js";
 import {
-  waitForStableAnswer,
-  snapshotPriorAnswers,
   countAnswerContainers,
+  findQuotaNotice,
+  readBaseline,
+  waitForStableAnswer,
+  type ChatBaseline,
 } from "../notebooklm/chat.js";
 import {
-  extractCitations as extractCitationsFromPage,
-  type SourceFormat,
+  extractCitations,
   type ExtractCitationsResult,
+  type SourceFormat,
 } from "../notebooklm/citations.js";
-import {
-  addSource as addSourceToPage,
-  type AddSourceInput,
-  type AddSourceResult,
-} from "../notebooklm/sources.js";
-import {
-  generateAudioOverview as generateAudioOnPage,
-  downloadAudioOverview as downloadAudioOnPage,
-  getAudioStatusOnPage,
-} from "../notebooklm/audio.js";
-// Side-effect imports: each registers its Studio-output strategy into the
-// shared engine (studio-outputs.ts) on load. No named exports needed here —
-// generateStudioOutput/etc. below dispatch generically across every
-// registered type.
-import "../notebooklm/video-overview.js";
-import "../notebooklm/infographic.js";
-import "../notebooklm/slides.js";
-import "../notebooklm/datatable.js";
-import "../notebooklm/mindmap.js";
-import "../notebooklm/flashcards.js";
-import "../notebooklm/quiz.js";
-import {
-  generateStudioOutput,
-  getStudioOutputStatus,
-  downloadStudioOutput,
-  getStudioOutputContent,
-  type StudioOutputType,
-  type StudioGenerateOptions,
-  type StudioGenerationResult,
-  type StudioDownloadResult,
-  type StudioContentResult,
-} from "../notebooklm/studio-outputs.js";
-import { CONFIG } from "../config.js";
+import { Selectors, joinAlt } from "../notebooklm/selectors.js";
+import type { ProgressCallback, SessionInfo } from "../types.js";
+import { Mutex, sleep } from "../utils/async.js";
 import { log } from "../utils/logger.js";
-import type { SessionInfo, ProgressCallback } from "../types.js";
-import { RateLimitError } from "../errors.js";
+import { humanType, randomDelay } from "../utils/stealth-utils.js";
+import type { SharedContextManager } from "./shared-context-manager.js";
+
+/** A submitted question whose answer has not been collected. */
+interface PendingQuestion {
+  question: string;
+  baseline: ChatBaseline;
+}
+
+export interface AskOptions {
+  progress: ProgressCallback;
+  signal?: AbortSignal;
+  timeoutMs: number;
+  sourceFormat: SourceFormat;
+}
+
+/** Progress and cancellation for the operation currently running. */
+interface OperationContext {
+  progress: ProgressCallback;
+  signal: AbortSignal;
+}
 
 export class BrowserSession {
-  public readonly sessionId: string;
-  public readonly notebookUrl: string;
-  public readonly createdAt: number;
-  public lastActivity: number;
-  public messageCount: number;
+  readonly createdAt = Date.now();
+  lastActivity = Date.now();
 
-  private context!: BrowserContext;
-  private sharedContextManager: SharedContextManager;
-  private authManager: AuthManager;
+  /** False until the notebook has opened once. */
+  opened = false;
+
+  private messageCount = 0;
   private page: Page | null = null;
-  private initialized: boolean = false;
+  private pending: PendingQuestion | null = null;
+  private readonly lock = new Mutex();
+  /** Aborts whatever is running when the session is closed. */
+  private readonly closing = new AbortController();
 
   constructor(
-    sessionId: string,
-    sharedContextManager: SharedContextManager,
-    authManager: AuthManager,
-    notebookUrl: string
-  ) {
-    this.sessionId = sessionId;
-    this.sharedContextManager = sharedContextManager;
-    this.authManager = authManager;
-    this.notebookUrl = notebookUrl;
-    this.createdAt = Date.now();
-    this.lastActivity = Date.now();
-    this.messageCount = 0;
+    readonly sessionId: string,
+    readonly notebookUrl: string,
+    private readonly browser: SharedContextManager,
+    private readonly authManager: AuthManager
+  ) {}
 
-    log.info(`🆕 BrowserSession ${sessionId} created`);
-  }
+  // ------------------------------------------------------------------
+  // Operations
+  // ------------------------------------------------------------------
 
   /**
-   * Initialize the session by creating a page and navigating to the notebook
+   * Run `work` on this session's tab, exclusively. Opens the tab when needed
+   * and retries once if it dies during the work.
    */
-  async init(): Promise<void> {
-    if (this.initialized) {
-      log.warning(`⚠️  Session ${this.sessionId} already initialized`);
-      return;
-    }
-
-    log.info(`🚀 Initializing session ${this.sessionId}...`);
-
-    try {
-      // Ensure a valid shared context
-      this.context = await this.sharedContextManager.getOrCreateContext();
-
-      // Create new page (tab) in the shared context (with auto-recovery)
-      try {
-        this.page = await this.context.newPage();
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        if (
-          /has been closed|Target .* closed|Browser has been closed|Context .* closed/i.test(msg)
-        ) {
-          log.warning("  ♻️  Context was closed. Recreating and retrying newPage...");
-          this.context = await this.sharedContextManager.getOrCreateContext();
-          this.page = await this.context.newPage();
-        } else {
-          throw e;
-        }
-      }
-      log.success(`  ✅ Created new page`);
-
-      // Navigate to notebook
-      log.info(`  🌐 Navigating to: ${this.notebookUrl}`);
-      await this.page.goto(this.notebookUrl, {
-        waitUntil: "domcontentloaded",
-        timeout: CONFIG.browserTimeout,
-      });
-
-      // Wait for page to stabilize
-      await randomDelay(2000, 3000);
-
-      // Check if we need to login
-      const isAuthenticated = await this.authManager.validateCookiesExpiry(this.context);
-
-      if (!isAuthenticated) {
-        log.warning(`  🔑 Session ${this.sessionId} needs authentication`);
-        const loginSuccess = await this.ensureAuthenticated();
-        if (!loginSuccess) {
-          throw new Error("Failed to authenticate session");
-        }
-      } else {
-        log.success(`  ✅ Session already authenticated`);
-      }
-
-      // CRITICAL: Restore sessionStorage from saved state
-      // This is essential for maintaining Google session state!
-      log.info(`  🔄 Restoring sessionStorage...`);
-      const sessionData = await this.authManager.loadSessionStorage();
-      if (sessionData) {
-        const entryCount = Object.keys(sessionData).length;
-        if (entryCount > 0) {
-          await this.restoreSessionStorage(sessionData, entryCount);
-        } else {
-          log.info(`  ℹ️  SessionStorage empty (fresh session)`);
-        }
-      } else {
-        log.info(`  ℹ️  No saved sessionStorage found (fresh session)`);
-      }
-
-      // Wait for NotebookLM interface to load
-      log.info(`  ⏳ Waiting for NotebookLM interface...`);
-      await this.waitForNotebookLMReady();
-
-      this.initialized = true;
-      this.updateActivity();
-      log.success(`✅ Session ${this.sessionId} initialized successfully`);
-    } catch (error) {
-      log.error(`❌ Failed to initialize session ${this.sessionId}: ${error}`);
-      if (this.page) {
-        await this.page.close();
-        this.page = null;
-      }
-      throw error;
-    }
-  }
-
-  /**
-   * Wait for NotebookLM interface to be ready
-   *
-   * IMPORTANT: Matches Python implementation EXACTLY!
-   * - Uses SPECIFIC selectors (textarea.query-box-input)
-   * - Checks ONLY for "visible" state (NOT disabled!)
-   * - NO placeholder checks (let NotebookLM handle that!)
-   *
-   * Based on Python _wait_for_ready() from browser_session.py:104-113
-   */
-  private async waitForNotebookLMReady(): Promise<void> {
-    if (!this.page) {
-      throw new Error("Page not initialized");
-    }
-
-    try {
-      // PRIMARY: Exact Python selector - textarea.query-box-input
-      log.info("  ⏳ Waiting for chat input (textarea.query-box-input)...");
-      await this.page.waitForSelector("textarea.query-box-input", {
-        timeout: 10000, // Python uses 10s timeout
-        state: "visible", // ONLY check visibility (NO disabled check!)
-      });
-      log.success("  ✅ Chat input ready!");
-    } catch {
-      // FALLBACK: Python alternative selector
-      try {
-        log.info("  ⏳ Trying fallback selector (aria-label)...");
-        await this.page.waitForSelector('textarea[aria-label="Feld für Anfragen"]', {
-          timeout: 5000, // Python uses 5s for fallback
-          state: "visible",
-        });
-        log.success("  ✅ Chat input ready (fallback)!");
-      } catch (error) {
-        log.error(`  ❌ NotebookLM interface not ready: ${error}`);
-        throw new Error(
-          "Could not find NotebookLM chat input. " +
-            "Please ensure the notebook page has loaded correctly.",
-          { cause: error }
-        );
-      }
-    }
-  }
-
-  /** True when the page is missing, closed, or was never initialised. */
-  private needsInit(): boolean {
-    return !this.initialized || !this.page || this.isPageClosedSafe();
-  }
-
-  /** Initialise (or re-initialise) the page when {@link needsInit} says so. */
-  private async ensureInitialized(): Promise<void> {
-    if (this.needsInit()) await this.init();
-  }
-
-  private isPageClosedSafe(): boolean {
-    if (!this.page) return true;
-    try {
-      if (this.page.isClosed()) return true;
-      // Accessing URL should be safe; if page is gone, this may throw.
-      void this.page.url();
-      return false;
-    } catch {
-      return true;
-    }
-  }
-
-  /**
-   * Runs `fn` once; if it fails with a closed-page/context error, reinitialises
-   * the session and retries `fn` exactly once. Shared by every method that
-   * touches `this.page`, so page/context loss is recovered from consistently
-   * instead of each caller reimplementing the same regex + reinit + retry.
-   */
-  private async withRecovery<T>(label: string, fn: () => Promise<T>): Promise<T> {
-    try {
-      return await fn();
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      if (/has been closed|Target .* closed|Browser has been closed|Context .* closed/i.test(msg)) {
-        log.warning(
-          `  ♻️  Detected closed page/context during ${label}. Recovering session and retrying...`
-        );
-        this.initialized = false;
-        if (this.page) {
-          try {
-            await this.page.close();
-          } catch {
-            /* page already gone */
-          }
-        }
-        this.page = null;
-        await this.init();
-        return await fn();
-      }
-      log.error(`❌ [${this.sessionId}] Failed during ${label}: ${msg}`);
-      throw error;
-    }
-  }
-
-  /**
-   * Ensure the session is authenticated, perform auto-login if needed
-   */
-  private async ensureAuthenticated(): Promise<boolean> {
-    if (!this.page) {
-      throw new Error("Page not initialized");
-    }
-
-    log.info(`🔑 Checking authentication for session ${this.sessionId}...`);
-
-    // Check cookie validity
-    const isValid = await this.authManager.validateCookiesExpiry(this.context);
-
-    if (isValid) {
-      log.success(`  ✅ Cookies valid`);
-      return true;
-    }
-
-    log.warning(`  ⚠️  Cookies expired or invalid`);
-
-    // Try to get valid auth state
-    const statePath = await this.authManager.getValidStatePath();
-
-    if (statePath) {
-      // Load saved state
-      log.info(`  📂 Loading auth state from: ${statePath}`);
-      await this.authManager.loadAuthState(this.context, statePath);
-
-      // Reload page to apply new auth
-      log.info(`  🔄 Reloading page...`);
-      await (this.page as Page).reload({ waitUntil: "domcontentloaded" });
-      await randomDelay(2000, 3000);
-
-      // Check if it worked
-      const nowValid = await this.authManager.validateCookiesExpiry(this.context);
-      if (nowValid) {
-        log.success(`  ✅ Auth state loaded successfully`);
-        return true;
-      }
-    }
-
-    // Need fresh login
-    log.warning(`  🔑 Fresh login required`);
-
-    if (CONFIG.autoLoginEnabled) {
-      log.info(`  🤖 Attempting auto-login...`);
-      const loginSuccess = await this.authManager.loginWithCredentials(
-        this.context,
-        this.page,
-        CONFIG.loginEmail,
-        CONFIG.loginPassword
-      );
-
-      if (loginSuccess) {
-        log.success(`  ✅ Auto-login successful`);
-        // Navigate back to notebook
-        await this.page.goto(this.notebookUrl, {
-          waitUntil: "domcontentloaded",
-        });
-        await randomDelay(2000, 3000);
-        return true;
-      } else {
-        log.error(`  ❌ Auto-login failed`);
-        return false;
-      }
-    } else {
-      log.error(`  ❌ Auto-login disabled and no valid auth state - manual login required`);
-      return false;
-    }
-  }
-
-  private getOriginFromUrl(url: string): string | null {
-    try {
-      return new URL(url).origin;
-    } catch {
-      return null;
-    }
-  }
-
-  /**
-   * Safely restore sessionStorage when the page is on the expected origin
-   */
-  private async restoreSessionStorage(
-    sessionData: Record<string, string>,
-    entryCount: number
-  ): Promise<void> {
-    if (!this.page) {
-      log.warning(`  ⚠️  Cannot restore sessionStorage without an active page`);
-      return;
-    }
-
-    const targetOrigin = this.getOriginFromUrl(this.notebookUrl);
-    if (!targetOrigin) {
-      log.warning(`  ⚠️  Unable to determine target origin for sessionStorage restore`);
-      return;
-    }
-
-    let restored = false;
-
-    const applyToPage = async (): Promise<boolean> => {
-      if (!this.page) {
-        return false;
-      }
-
-      const currentOrigin = this.getOriginFromUrl(this.page.url());
-      if (currentOrigin !== targetOrigin) {
-        return false;
-      }
-
-      try {
-        await this.page.evaluate((data) => {
-          for (const [key, value] of Object.entries(data)) {
-            sessionStorage.setItem(key, value);
-          }
-        }, sessionData);
-        restored = true;
-        log.success(`  ✅ SessionStorage restored: ${entryCount} entries`);
-        return true;
-      } catch (error) {
-        log.warning(`  ⚠️  Failed to restore sessionStorage: ${error}`);
-        return false;
-      }
-    };
-
-    if (await applyToPage()) {
-      return;
-    }
-
-    log.info(`  ⏳ Waiting for NotebookLM origin before restoring sessionStorage...`);
-
-    const handleNavigation = async () => {
-      if (restored) {
-        return;
-      }
-
-      if (await applyToPage()) {
-        this.page?.off("framenavigated", handleNavigation);
-      }
-    };
-
-    this.page.on("framenavigated", handleNavigation);
-  }
-
-  /**
-   * Ask a question to NotebookLM
-   */
-  async ask(question: string, sendProgress?: ProgressCallback): Promise<string> {
-    const askOnce = async (): Promise<string> => {
-      if (this.needsInit()) {
-        log.warning(`  ℹ️  Session not initialized or page missing → re-initializing...`);
-        await this.init();
-      }
-
-      log.info(`💬 [${this.sessionId}] Asking: "${question.substring(0, 100)}..."`);
-      const page = this.page!;
-      // Ensure we're still authenticated
-      await sendProgress?.("Verifying authentication...", 2, 5);
-      const isAuth = await this.authManager.validateCookiesExpiry(this.context);
-      if (!isAuth) {
-        log.warning(`  🔑 Session expired, re-authenticating...`);
-        await sendProgress?.("Re-authenticating session...", 2, 5);
-        const reAuthSuccess = await this.ensureAuthenticated();
-        if (!reAuthSuccess) {
-          throw new Error("Failed to re-authenticate session");
-        }
-      }
-
-      // Snapshot existing responses BEFORE asking — uses the v2 chat module
-      // (issue #43). Falls back to the legacy snapshot only if the v2 helper
-      // produced nothing, so we don't regress when the new selectors miss.
-      log.info(`  📸 Snapshotting existing responses...`);
-      // Count BEFORE the question is submitted: the wait uses growth in the
-      // container count as its primary signal that a new answer arrived.
-      const priorAnswerCount = await countAnswerContainers(page);
-      let existingResponses = await snapshotPriorAnswers(page);
-      if (existingResponses.length === 0) {
-        existingResponses = await snapshotAllResponses(page);
-      }
-      log.success(`  ✅ Captured ${existingResponses.length} existing responses`);
-
-      // Find the chat input
-      const inputSelector = await this.findChatInput();
-      if (!inputSelector) {
-        throw new Error(
-          "Could not find visible chat input element. " +
-            "Please check if the notebook page has loaded correctly."
-        );
-      }
-
-      log.info(`  ⌨️  Typing question with human-like behavior...`);
-      await sendProgress?.("Typing question with human-like behavior...", 2, 5);
-      await humanType(page, inputSelector, question, {
-        withTypos: true,
-        wpm: Math.max(CONFIG.typingWpmMin, CONFIG.typingWpmMax),
-      });
-
-      // Small pause before submitting
-      await randomDelay(500, 1000);
-
-      // Submit the question (Enter key)
-      log.info(`  📤 Submitting question...`);
-      await sendProgress?.("Submitting question...", 3, 5);
-      await page.keyboard.press("Enter");
-
-      // Small pause after submit
-      await randomDelay(1000, 1500);
-
-      // Wait for the response with streaming-stability detection (issue #43).
-      // Timeout comes from CONFIG.answerTimeoutMs, which only the
-      // ANSWER_TIMEOUT_MS env var sets — `browser_options.timeout_ms` maps to
-      // the per-action browserTimeout and does NOT extend this wait.
-      log.info(`  ⏳ Waiting for response (streaming-stability)...`);
-      await sendProgress?.("Waiting for NotebookLM response (streaming-stability)...", 3, 5);
-      const answer = await waitForStableAnswer(page, {
-        question,
-        timeoutMs: CONFIG.answerTimeoutMs,
-        pollIntervalMs: 750,
-        ignoreTexts: existingResponses,
-        priorAnswerCount,
-      });
-
-      if (!answer) {
-        throw new Error("Timeout waiting for response from NotebookLM");
-      }
-
-      // Check for rate limit errors AFTER receiving answer
-      log.info(`  🔍 Checking for rate limit errors...`);
-      if (await this.detectRateLimitError()) {
-        throw new RateLimitError(
-          "NotebookLM rate limit reached (50 queries/day for free accounts)"
-        );
-      }
-
-      // Update session stats
-      this.messageCount++;
-      this.updateActivity();
-
-      log.success(
-        `✅ [${this.sessionId}] Received answer (${answer.length} chars, ${this.messageCount} total messages)`
-      );
-
-      return answer;
-    };
-
-    return this.withRecovery("ask", askOnce);
-  }
-
-  /**
-   * Add a new source (URL or pasted text) to the active notebook page
-   * (issue #25). Lazily initialises the session so the caller can use this
-   * without first running `ask()`.
-   */
-  async addSource(input: AddSourceInput): Promise<AddSourceResult> {
-    await this.ensureInitialized();
-    return await addSourceToPage(this.page!, input);
-  }
-
-  /**
-   * Generate an Audio Overview for the active notebook (issue #11).
-   */
-  async generateAudio(options: StudioGenerateOptions = {}): Promise<StudioGenerationResult> {
-    await this.ensureInitialized();
-    return this.withRecovery("generateAudio", () => generateAudioOnPage(this.page!, options));
-  }
-
-  /**
-   * Non-blocking probe for the current Audio Overview state (issue #11).
-   */
-  async getAudioStatus(): Promise<StudioGenerationResult> {
-    await this.ensureInitialized();
-    return this.withRecovery("getAudioStatus", () => getAudioStatusOnPage(this.page!));
-  }
-
-  /**
-   * Download the most recent Audio Overview (issue #11).
-   */
-  async downloadAudio(destinationDir: string): Promise<StudioDownloadResult> {
-    await this.ensureInitialized();
-    return this.withRecovery("downloadAudio", () =>
-      downloadAudioOnPage(this.page!, destinationDir)
-    );
-  }
-
-  /**
-   * Trigger generation of any registered Studio output type (Task 7). Thin
-   * pass-through onto the generic engine, same shape as `generateAudio`.
-   */
-  async generateStudioOutput(
-    type: StudioOutputType,
-    options: StudioGenerateOptions & { difficulty?: string } = {}
-  ): Promise<StudioGenerationResult> {
-    await this.ensureInitialized();
-    return this.withRecovery("generateStudioOutput", () =>
-      generateStudioOutput(this.page!, type, options)
-    );
-  }
-
-  /**
-   * Non-blocking probe for any registered Studio output type (Task 7).
-   */
-  async getStudioOutputStatus(type: StudioOutputType): Promise<StudioGenerationResult> {
-    await this.ensureInitialized();
-    return this.withRecovery("getStudioOutputStatus", () =>
-      getStudioOutputStatus(this.page!, type)
-    );
-  }
-
-  /**
-   * Download a completed file-kind Studio output (Task 7).
-   */
-  async downloadStudioOutput(
-    type: StudioOutputType,
-    destinationDir: string
-  ): Promise<StudioDownloadResult> {
-    await this.ensureInitialized();
-    return this.withRecovery("downloadStudioOutput", () =>
-      downloadStudioOutput(this.page!, type, destinationDir)
-    );
-  }
-
-  /**
-   * Extract a completed structured-kind Studio output as JSON (Task 7).
-   */
-  async getStudioOutputContent(type: StudioOutputType): Promise<StudioContentResult> {
-    await this.ensureInitialized();
-    return this.withRecovery("getStudioOutputContent", () =>
-      getStudioOutputContent(this.page!, type)
-    );
-  }
-
-  /**
-   * Pull DOM-level citations from the most recent answer on this session's
-   * page (issue #20). Must be called immediately after `ask()` — before any
-   * follow-up question disturbs the source panel.
-   */
-  async extractCitations(answer: string, format: SourceFormat): Promise<ExtractCitationsResult> {
-    if (format === "none" || !this.page || this.isPageClosedSafe()) {
-      return { citations: [], formattedAnswer: answer };
-    }
-    try {
-      return await extractCitationsFromPage(this.page, answer, format);
-    } catch (err) {
-      log.warning(`  ⚠️  Citation extraction failed: ${err}`);
-      return { citations: [], formattedAnswer: answer };
-    }
-  }
-
-  /**
-   * Find the chat input element
-   *
-   * IMPORTANT: Matches Python implementation EXACTLY!
-   * - Uses SPECIFIC selectors from Python
-   * - Checks ONLY visibility (NOT disabled state!)
-   *
-   * Based on Python ask() method from browser_session.py:166-171
-   */
-  private async findChatInput(): Promise<string | null> {
-    if (!this.page) {
-      return null;
-    }
-
-    const selectors = [
-      // Stable class — language-agnostic.
-      "textarea.query-box-input",
-      // Locale-bound aria-label fallbacks for older builds.
-      'textarea[aria-label="Feld für Anfragen"]',
-      'textarea[aria-label*="anfrag" i]',
-      'textarea[aria-label*="query" i]',
-      'textarea[aria-label*="zone de requete" i]',
-      'textarea[aria-label*="requete" i]',
-      'textarea[aria-label*="consulta" i]',
-      'textarea[aria-label*="domanda" i]',
-    ];
-
-    const tryFind = async (): Promise<string | null> => {
-      for (const selector of selectors) {
+  async run<T>(
+    work: (page: Page, op: OperationContext) => Promise<T>,
+    options: { progress: ProgressCallback; signal?: AbortSignal }
+  ): Promise<T> {
+    const signal = options.signal
+      ? AbortSignal.any([options.signal, this.closing.signal])
+      : this.closing.signal;
+    const op: OperationContext = { progress: options.progress, signal };
+
+    return this.lock.run(async () => {
+      for (let attempt = 1; ; attempt++) {
         try {
-          const element = await this.page!.$(selector);
-          if (element && (await element.isVisible())) {
-            return selector;
-          }
-        } catch {
-          continue;
-        }
-      }
-      return null;
-    };
-
-    let hit = await tryFind();
-    if (hit) {
-      log.success(`  ✅ Found chat input: ${hit}`);
-      return hit;
-    }
-
-    // Recovery: chat input is most often hidden because (a) a leftover Add-
-    // source / customise modal is still mounted, (b) a citation source-panel
-    // is open, or (c) we navigated to `?addSource=true` and never cleaned the
-    // URL up. Try all three remedies and re-probe.
-    log.warning("  ⚠️  Chat input not visible, attempting recovery…");
-    try {
-      await this.page.keyboard.press("Escape").catch(() => undefined);
-      await this.page.keyboard.press("Escape").catch(() => undefined);
-      await randomDelay(200, 400);
-      hit = await tryFind();
-      if (hit) {
-        log.success(`  ✅ Found chat input after Escape: ${hit}`);
-        return hit;
-      }
-
-      const url = this.page.url();
-      if (url.includes("addSource=true") || url.includes("?")) {
-        const cleanUrl = url.replace(/[?&]addSource=true/g, "").replace(/&$/, "");
-        if (cleanUrl !== url) {
-          log.info(`  ↻ Cleaning URL state: ${url} → ${cleanUrl}`);
-          await this.page
-            .goto(cleanUrl, { waitUntil: "domcontentloaded", timeout: 15_000 })
-            .catch(() => undefined);
-          await randomDelay(800, 1200);
-          hit = await tryFind();
-          if (hit) {
-            log.success(`  ✅ Found chat input after URL clean: ${hit}`);
-            return hit;
-          }
-        }
-      }
-
-      // Last resort: reload the notebook page entirely.
-      log.warning("  ⚠️  Reloading notebook page as last resort…");
-      await this.page
-        .goto(this.notebookUrl, { waitUntil: "domcontentloaded", timeout: 20_000 })
-        .catch(() => undefined);
-      await randomDelay(1500, 2500);
-      hit = await tryFind();
-      if (hit) {
-        log.success(`  ✅ Found chat input after reload: ${hit}`);
-        return hit;
-      }
-    } catch (err) {
-      log.warning(`  ⚠️  Recovery failed: ${err}`);
-    }
-
-    log.error("  ❌ Could not find visible chat input");
-    return null;
-  }
-
-  /**
-   * Detect if a rate limit error occurred
-   *
-   * Searches the page for error messages indicating rate limit/quota exhaustion.
-   * Free NotebookLM accounts have 50 queries/day limit.
-   *
-   * @returns true if rate limit error detected, false otherwise
-   */
-  private async detectRateLimitError(): Promise<boolean> {
-    if (!this.page) {
-      return false;
-    }
-
-    // Error message selectors (common patterns for error containers)
-    const errorSelectors = [
-      ".error-message",
-      ".error-container",
-      "[role='alert']",
-      ".rate-limit-message",
-      "[data-error]",
-      ".notification-error",
-      ".alert-error",
-      ".toast-error",
-    ];
-
-    // Keywords that indicate rate limiting
-    const keywords = [
-      "rate limit",
-      "limit exceeded",
-      "quota exhausted",
-      "daily limit",
-      "limit reached",
-      "too many requests",
-      "ratenlimit",
-      "quota",
-      "query limit",
-      "request limit",
-    ];
-
-    // Check error containers for rate limit messages
-    for (const selector of errorSelectors) {
-      try {
-        const elements = await this.page.$$(selector);
-        for (const el of elements) {
-          try {
-            const text = await el.innerText();
-            const lower = text.toLowerCase();
-
-            if (keywords.some((k) => lower.includes(k))) {
-              log.error(`🚫 Rate limit detected: ${text.slice(0, 100)}`);
-              return true;
-            }
-          } catch {
-            continue;
-          }
-        }
-      } catch {
-        continue;
-      }
-    }
-
-    // Also check if chat input is disabled (sometimes NotebookLM disables input when rate limited)
-    try {
-      const inputSelector = "textarea.query-box-input";
-      const input = await this.page.$(inputSelector);
-      if (input) {
-        const isDisabled = await input.evaluate((el) => {
-          return (
-            (el as HTMLTextAreaElement).disabled || (el as HTMLElement).hasAttribute("disabled")
-          );
-        });
-
-        if (isDisabled) {
-          // Check if there's an error message near the input
-          const parent = await input.evaluateHandle((el) => el.parentElement);
-          const parentEl = parent.asElement();
-          if (parentEl) {
-            try {
-              const parentText = await parentEl.innerText();
-              const lower = parentText.toLowerCase();
-              if (keywords.some((k) => lower.includes(k))) {
-                log.error(`🚫 Rate limit detected: Chat input disabled with error message`);
-                return true;
+          const page = await this.ensureOpen(op);
+          const result = await work(page, op);
+          await this.authManager.refreshSavedState(page.context());
+          return result;
+        } catch (error) {
+          // Closing the session or cancelling the call explains any error the
+          // page reports afterwards.
+          signal.throwIfAborted();
+          if (!isRecoverable(error)) throw error;
+          const lost = this.pending;
+          await this.dropPage();
+          if (lost) {
+            // Repeating the work would send the question, and spend quota, twice.
+            throw new ToolError(
+              "OPERATION_FAILED",
+              "The browser tab was lost after the question had been sent, and its answer with it",
+              {
+                retryable: true,
+                nextStep: "Ask again if the answer is still needed. That uses another query.",
+                data: { session_id: this.sessionId },
               }
-            } catch {
-              // Ignore
-            }
+            );
           }
+          if (attempt > 1) throw error;
+          log.warning(`♻️  [${this.sessionId}] Tab lost (${errorMessage(error)}); reopening it`);
+        } finally {
+          this.lastActivity = Date.now();
         }
       }
-    } catch {
-      // Ignore errors checking input state
-    }
-
-    return false;
+    }, signal);
   }
 
   /**
-   * Reset the chat history (start a new conversation)
+   * Ask a question and return the answer, with citations rendered as asked.
+   *
+   * If the answer is not complete in time (or the call is cancelled), the
+   * question stays pending: asking the same question again on this session
+   * collects its answer instead of submitting it, and spending quota, twice.
    */
-  async reset(): Promise<void> {
-    const resetOnce = async (): Promise<void> => {
-      await this.ensureInitialized();
-      log.info(`🔄 [${this.sessionId}] Resetting chat history...`);
-      // Reload the page to clear chat history
-      await (this.page as Page).reload({ waitUntil: "domcontentloaded" });
-      await randomDelay(2000, 3000);
+  async ask(question: string, options: AskOptions): Promise<ExtractCitationsResult> {
+    const text = normalizeQuestion(question);
+    if (!text) throw new ToolError("INVALID_ARGUMENT", "`question` must not be empty");
+    const deadline = Date.now() + options.timeoutMs;
 
-      // Wait for interface to be ready again
-      await this.waitForNotebookLMReady();
-
-      // Reset message count
-      this.messageCount = 0;
-      this.updateActivity();
-
-      log.success(`✅ [${this.sessionId}] Chat history reset`);
-    };
-
-    await this.withRecovery("reset", resetOnce);
-  }
-
-  /**
-   * Close the session
-   */
-  async close(): Promise<void> {
-    log.info(`🛑 Closing session ${this.sessionId}...`);
-
-    if (this.page) {
-      try {
-        await this.page.close();
-        this.page = null;
-        log.success(`  ✅ Page closed`);
-      } catch (error) {
-        log.warning(`  ⚠️  Error closing page: ${error}`);
+    return this.run(async (page, op) => {
+      if (this.pending && (await holdsText(page, this.pending.question))) {
+        // Cancelled before it was sent: the chat box still holds it.
+        this.pending = null;
       }
-    }
-
-    this.initialized = false;
-    log.success(`✅ Session ${this.sessionId} closed`);
+      if (this.pending && this.pending.question !== text) {
+        await op.progress("Letting the previous question finish first...");
+        await this.collect(page, op, deadline).catch((error) => {
+          // How the earlier question failed does not matter to this one.
+          if (!(error instanceof ToolError) || error.code !== "OPERATION_FAILED") throw error;
+        });
+        this.pending = null;
+      }
+      if (!this.pending) await this.submit(page, text, op);
+      const answer = await this.collect(page, op, deadline);
+      const result = await this.withCitations(page, answer, options.sourceFormat, op.signal);
+      // Only now is it delivered: a call cancelled before this can be repeated.
+      op.signal.throwIfAborted();
+      this.pending = null;
+      this.messageCount++;
+      return result;
+    }, options);
   }
 
-  /**
-   * Update last activity timestamp
-   */
-  updateActivity(): void {
-    this.lastActivity = Date.now();
+  /** Start the conversation over in the same tab. */
+  async reset(options: { progress: ProgressCallback; signal?: AbortSignal }): Promise<void> {
+    await this.run(async (_page, op) => {
+      // Reopening the notebook also recovers a tab in a bad state.
+      await this.dropPage();
+      await this.ensureOpen(op);
+      this.messageCount = 0;
+    }, options);
   }
 
-  /**
-   * Check if session has expired (inactive for too long)
-   */
-  isExpired(timeoutSeconds: number): boolean {
-    const inactiveSeconds = (Date.now() - this.lastActivity) / 1000;
-    return inactiveSeconds > timeoutSeconds;
+  /** Close the tab and fail anything still running on it. */
+  async close(): Promise<void> {
+    this.closing.abort(
+      new ToolError("SESSION_CLOSED", `Session ${this.sessionId} was closed`, {
+        nextStep: "Omit `session_id` to continue in a new session.",
+      })
+    );
+    await this.dropPage();
+    log.info(`🛑 Session ${this.sessionId} closed`);
   }
 
-  /**
-   * Get session information
-   */
+  /** The question whose answer has not been collected, if any. */
+  get pendingQuestion(): string | null {
+    return this.pending?.question ?? null;
+  }
+
+  /** True while an operation is running or queued. */
+  get busy(): boolean {
+    return this.lock.busy;
+  }
+
   getInfo(): SessionInfo {
     const now = Date.now();
     return {
@@ -893,6 +201,262 @@ export class BrowserSession {
       inactive_seconds: (now - this.lastActivity) / 1000,
       message_count: this.messageCount,
       notebook_url: this.notebookUrl,
+      busy: this.busy,
+      ...(this.pending ? { pending_question: this.pending.question } : {}),
     };
   }
+
+  // ------------------------------------------------------------------
+  // Tab lifecycle
+  // ------------------------------------------------------------------
+
+  private async dropPage(): Promise<void> {
+    const page = this.page;
+    this.page = null;
+    this.pending = null;
+    await page?.close().catch(() => undefined);
+  }
+
+  private async ensureOpen(op: OperationContext): Promise<Page> {
+    if (this.page && !this.page.isClosed() && !isGoogleLoginUrl(this.page.url())) return this.page;
+    await this.dropPage();
+    op.signal.throwIfAborted();
+
+    await op.progress("Opening the notebook...");
+    const context = await this.browser.getOrCreateContext();
+    const page = await context.newPage();
+    // The session may have been closed while the tab was opening.
+    if (op.signal.aborted) {
+      await page.close().catch(() => undefined);
+      op.signal.throwIfAborted();
+    }
+    this.page = page;
+    try {
+      await this.openNotebook(page);
+      if ((await this.waitUntilReady(page, op.signal)) === "signed-out") {
+        await this.authManager.signIn(page, op.progress, op.signal);
+        await this.openNotebook(page);
+        if ((await this.waitUntilReady(page, op.signal)) === "signed-out") {
+          throw new AuthRequiredError("Google asked to sign in again right after signing in");
+        }
+      }
+      this.opened = true;
+      return page;
+    } catch (error) {
+      await this.dropPage();
+      throw error;
+    }
+  }
+
+  private async openNotebook(page: Page): Promise<void> {
+    await page.goto(this.notebookUrl, {
+      waitUntil: "domcontentloaded",
+      timeout: CONFIG.browserTimeout,
+    });
+  }
+
+  /** Wait for the chat input, or find out why it will not come. */
+  private async waitUntilReady(page: Page, signal: AbortSignal): Promise<"ready" | "signed-out"> {
+    const deadline = Date.now() + CONFIG.browserTimeout;
+    while (Date.now() < deadline) {
+      if (isGoogleLoginUrl(page.url())) return "signed-out";
+      if (await findChatInput(page)) {
+        await this.waitForHistory(page, signal);
+        return "ready";
+      }
+      await sleep(250, signal);
+    }
+    if (!(await this.authManager.isSignedIn(page.context()))) return "signed-out";
+    const landedElsewhere = extractNotebookId(page.url()) !== extractNotebookId(this.notebookUrl);
+    throw new ToolError(
+      "NOTEBOOK_UNAVAILABLE",
+      landedElsewhere
+        ? `NotebookLM did not open ${this.notebookUrl}; it went to ${page.url()} instead`
+        : `The chat did not appear on ${this.notebookUrl} within ${CONFIG.browserTimeout / 1000}s`,
+      {
+        retryable: !landedElsewhere,
+        nextStep: landedElsewhere
+          ? "Check that the notebook still exists and that the signed-in Google account may open it."
+          : "Retry once. If it repeats, retry with `show_browser: true` so the user can see the page.",
+      }
+    );
+  }
+
+  /**
+   * Earlier messages can load after the chat input appears. Reading the chat
+   * before they have settled would make one of them look like a new answer.
+   */
+  private async waitForHistory(page: Page, signal: AbortSignal): Promise<void> {
+    const deadline = Date.now() + 6_000;
+    let count = -1;
+    let stableSince = Date.now();
+    while (Date.now() < deadline && Date.now() - stableSince < 1_500) {
+      const current = await countAnswerContainers(page);
+      if (current !== count) {
+        count = current;
+        stableSince = Date.now();
+      }
+      await sleep(250, signal);
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Chat
+  // ------------------------------------------------------------------
+
+  private async submit(page: Page, question: string, op: OperationContext): Promise<void> {
+    const input = await this.requireChatInput(page, op);
+    await op.progress("Typing the question...");
+    await humanType(page, input, question);
+    if ((await page.inputValue(input)) !== question) await page.fill(input, question);
+    const accepted = await page.inputValue(input);
+    if (accepted !== question) {
+      throw new ToolError(
+        "INVALID_ARGUMENT",
+        `NotebookLM's chat box took only ${accepted.length} of ${question.length} characters`,
+        { nextStep: "Shorten the question, or put long material in a source with `add_source`." }
+      );
+    }
+
+    await randomDelay();
+    op.signal.throwIfAborted();
+    const baseline = await readBaseline(page);
+    const containers = await countAnswerContainers(page);
+    const wasSubmitted = async (): Promise<boolean> => {
+      for (let i = 0; i < 12; i++) {
+        const left = await page.inputValue(input, { timeout: 1_000 }).catch(() => "");
+        if (left !== question || (await countAnswerContainers(page)) > containers) return true;
+        await sleep(250, op.signal);
+      }
+      return false;
+    };
+
+    // From here on the question may have been sent, so it counts as pending
+    // unless the box demonstrably still holds it.
+    this.pending = { question, baseline };
+    await page.press(input, "Enter");
+    if (await wasSubmitted()) return;
+    log.warning("⚠️  Enter did not submit the question; using the send button");
+    await page
+      .locator(joinAlt(Selectors.chat.submitButton))
+      .first()
+      .click({ timeout: 3_000 })
+      .catch(() => undefined);
+    if (await wasSubmitted()) return;
+
+    this.pending = null;
+    const notice = await findQuotaNotice(page);
+    if (notice) throw new RateLimitError(`NotebookLM reported a usage limit: ${notice}`);
+    throw new ToolError("OPERATION_FAILED", "NotebookLM did not accept the question", {
+      retryable: true,
+      nextStep: "Call `reset_session` for this session, then ask again.",
+    });
+  }
+
+  /** Wait for the pending question's answer. It stays pending until delivered. */
+  private async collect(page: Page, op: OperationContext, deadline: number): Promise<string> {
+    const pending = this.pending;
+    if (!pending) throw new Error("No question is pending");
+    await op.progress("Waiting for NotebookLM's answer...");
+    let answer: string | null;
+    try {
+      answer = await waitForStableAnswer(page, {
+        ...pending,
+        timeoutMs: Math.max(0, deadline - Date.now()),
+        signal: op.signal,
+      });
+    } catch (error) {
+      // NotebookLM refused to answer: nothing is left to collect.
+      if (error instanceof ToolError && !op.signal.aborted) this.pending = null;
+      throw error;
+    }
+    if (answer === null) {
+      throw new ToolError(
+        "ANSWER_PENDING",
+        `NotebookLM is still working on: "${pending.question.slice(0, 200)}"`,
+        {
+          retryable: true,
+          nextStep:
+            "Call `ask_question` again with this `session_id` and exactly the same question to " +
+            "collect the answer. It is not submitted twice and costs no extra query. If no " +
+            "answer ever comes, call `reset_session`.",
+          data: { session_id: this.sessionId, pending_question: pending.question },
+        }
+      );
+    }
+    return answer;
+  }
+
+  private async withCitations(
+    page: Page,
+    answer: string,
+    format: SourceFormat,
+    signal: AbortSignal
+  ): Promise<ExtractCitationsResult> {
+    try {
+      return await extractCitations(page, answer, format, signal);
+    } catch (error) {
+      signal.throwIfAborted();
+      log.warning(`⚠️  Citation extraction failed: ${errorMessage(error)}`);
+      return {
+        citations: [],
+        formattedAnswer: answer,
+        note: `Citations could not be read: ${errorMessage(error)}`,
+      };
+    }
+  }
+
+  /**
+   * The chat input's selector. A leftover dialog, an open source panel or a
+   * stale `?addSource=true` URL can hide it; undo those before giving up.
+   */
+  private async requireChatInput(page: Page, op: OperationContext): Promise<string> {
+    const found = await findChatInput(page);
+    if (found) return found;
+
+    log.warning("⚠️  Chat input hidden; dismissing dialogs");
+    await page.keyboard.press("Escape").catch(() => undefined);
+    await page.keyboard.press("Escape").catch(() => undefined);
+    await sleep(300, op.signal);
+    const afterEscape = await findChatInput(page);
+    if (afterEscape) return afterEscape;
+
+    log.warning("⚠️  Chat input still hidden; reopening the notebook");
+    await this.openNotebook(page);
+    if ((await this.waitUntilReady(page, op.signal)) === "signed-out") {
+      throw new AuthRequiredError("Google signed the browser out");
+    }
+    const afterReload = await findChatInput(page);
+    if (afterReload) return afterReload;
+    throw new ToolError("NOTEBOOK_UNAVAILABLE", "NotebookLM's chat box is not available", {
+      retryable: true,
+    });
+  }
+}
+
+/** The form in which questions are sent and compared. */
+export function normalizeQuestion(question: string): string {
+  return question.replace(/\r\n?/g, "\n").trim();
+}
+
+async function findChatInput(page: Page): Promise<string | null> {
+  for (const selector of Selectors.chat.queryInput) {
+    const visible = await page
+      .locator(selector)
+      .first()
+      .isVisible()
+      .catch((error) => {
+        if (isRecoverable(error)) throw error;
+        return false;
+      });
+    if (visible) return selector;
+  }
+  return null;
+}
+
+/** Whether the chat box still contains exactly `text`. */
+async function holdsText(page: Page, text: string): Promise<boolean> {
+  const input = await findChatInput(page);
+  if (!input) return false;
+  return (await page.inputValue(input, { timeout: 1_000 }).catch(() => "")) === text;
 }

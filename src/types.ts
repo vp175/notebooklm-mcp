@@ -13,19 +13,22 @@ export interface SessionInfo {
   inactive_seconds: number;
   message_count: number;
   notebook_url: string;
+  /** An operation is using the session right now. */
+  busy: boolean;
+  /** A submitted question whose answer has not been collected yet. */
+  pending_question?: string;
 }
 
 /**
  * Result from asking a question
  */
 export interface AskQuestionResult {
-  status: "success" | "error";
+  status: "success";
   question: string;
-  answer?: string;
-  error?: string;
+  answer: string;
   notebook_url: string;
-  session_id?: string;
-  session_info?: {
+  session_id: string;
+  session_info: {
     age_seconds: number;
     message_count: number;
     last_activity: number;
@@ -72,22 +75,18 @@ export interface AskQuestionResult {
 }
 
 /**
- * Tool call result for MCP (generic wrapper for tool responses)
+ * Report what a long call is doing. The dispatcher turns each message into an
+ * MCP progress notification with an increasing progress value.
  */
-export interface ToolResult<T = unknown> {
-  success: boolean;
-  data?: T;
-  error?: string;
-}
+export type ProgressCallback = (message: string) => Promise<void>;
 
-/**
- * Progress callback function for MCP progress notifications
- */
-export type ProgressCallback = (
-  message: string,
-  progress?: number,
-  total?: number
-) => Promise<void>;
+/** What the dispatcher gives a handler besides its arguments. */
+export interface ToolCallContext {
+  progress: ProgressCallback;
+  /** Aborts when the client cancels the call or goes away. */
+  signal: AbortSignal;
+  confirm: ConfirmContext;
+}
 
 /**
  * A confirmation round-trip, as the tool handlers see it.
