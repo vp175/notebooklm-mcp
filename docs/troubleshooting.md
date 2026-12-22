@@ -20,23 +20,21 @@ NOTEBOOKLM_BROWSER_CHANNEL=chromium npx notebooklm-mcp@latest
 
 The fallback is also auto-applied when launch errors match the known patterns, but setting the env var explicitly makes the choice deterministic.
 
-## `ask_question` times out
+## `ask_question` returns `ANSWER_PENDING`
 
-Symptom: The tool fails after roughly 10 min with a timeout error.
+NotebookLM had not finished when the wait ended (10 minutes by default). The answer is not lost: ask **exactly the same question** again with the returned `session_id`. It is collected, not asked twice, and costs no extra query. If nothing ever arrives, call `reset_session`.
 
-Checks:
+To wait longer, pass `timeout_ms` (at most 1 800 000) or set `ANSWER_TIMEOUT_MS`. To see what NotebookLM is doing, pass `show_browser: true`.
 
-1. Confirm the answer wait is sufficient — long-form prompts on notebooks with many sources legitimately exceed 2 min.
-   ```bash
-   ANSWER_TIMEOUT_MS=900000 npx notebooklm-mcp@latest   # 15 minutes
-   ```
-   This is the only way to change the answer wait: `browser_options.timeout_ms` sets the **per-action** browser timeout (`BROWSER_TIMEOUT`), not the answer wait, so passing it per call will not stop this timeout.
-2. Run with a visible browser to see what NotebookLM is doing:
-   ```json
-   { "name": "ask_question", "arguments": { "question": "...", "show_browser": true } }
-   ```
-   Or start the server with `HEADLESS=false`.
-3. Check `get_health` — if `authenticated=false`, the page is on the login screen, not the notebook.
+## A call returns `BUSY`
+
+Something else is using the browser in a way that cannot be shared: signing in, `cleanup_data`, switching between a visible and a hidden window, or all sessions are taken. Wait for it to finish, or stop a session with `close_session`.
+
+## An HTTP client gets `401` or `403`, or the server refuses to start
+
+- `Refusing to listen on … without a password`: set `NOTEBOOKLM_HTTP_TOKEN` when binding to anything but `127.0.0.1`.
+- `401`: the client must send `Authorization: Bearer <token>`.
+- `403`: the client reached the server under a name it does not know (a proxy, or `host.docker.internal`). Add that name to `NOTEBOOKLM_ALLOWED_HOSTS`.
 
 ## Session expired / repeated login prompts
 
@@ -44,8 +42,8 @@ Symptom: NotebookLM keeps redirecting to the login screen, or `get_health` repor
 
 Workflow:
 
-1. Close every Chrome / Chromium instance the user has open. An open Chrome can hold the persistent profile lock.
-2. `re_auth` to wipe stored auth and prompt for a fresh login.
+1. Close other programs that use this server's Chrome profile, such as a second MCP client.
+2. `re_auth` to sign in afresh. The old login is replaced only once the new one has succeeded.
 3. If `re_auth` fails repeatedly, run `cleanup_data` with the library preserved:
    ```json
    { "name": "cleanup_data", "arguments": { "confirm": false, "preserve_library": true } }
@@ -126,15 +124,9 @@ Options:
 - Wait until the daily quota resets.
 - Upgrade to Google AI Pro/Ultra for higher limits.
 
-## Stealth typing too slow
+## Typing a question takes too long
 
-The default `160–240 WPM` range is realistic but slow for batch use. Either disable stealth typing or tighten the range:
-
-```bash
-STEALTH_HUMAN_TYPING=false npx notebooklm-mcp@latest
-# or
-TYPING_WPM_MIN=400 TYPING_WPM_MAX=600 npx notebooklm-mcp@latest
-```
+At most 4 seconds are spent typing a question; the rest is inserted at once. Lower `TYPING_MAX_MS`, or set `STEALTH_HUMAN_TYPING=false` to insert everything at once.
 
 ## Citations are empty for `source_format=footnotes`
 
@@ -168,12 +160,6 @@ NOTEBOOKLM_AI_MARKER_PREFIX="[notebooklm]" npx notebooklm-mcp@latest
 
 The `_provenance` envelope on the result remains regardless.
 
-## HTTP transport: `unknown session`
-
-Cause: The client made a `GET /mcp` or `POST /mcp` (non-initialize) without echoing the `Mcp-Session-Id` returned by the initial `initialize` response.
-
-Fix: Capture the `Mcp-Session-Id` response header from the initialize call and pass it on every subsequent request. The lifecycle is owned by the MCP SDK's `StreamableHTTPServerTransport`. Sessions live in process memory only, so a server restart invalidates every one of them — re-`initialize` after a restart rather than retrying the old id.
-
 ## A tool call fails with "Invalid arguments"
 
 Cause: arguments are validated against the tool's declared `inputSchema` before dispatch. A missing required argument, a wrong type, or a value outside an `enum` is refused with a message naming the offending field — this replaces the internal stack traces (and, for `add_notebook`, the half-empty library entries) those calls used to produce.
@@ -199,7 +185,7 @@ Note that `NOTEBOOKLM_DISABLED_TOOLS` is merged with the persisted list rather t
 
 Not a hang. `setup_auth` **blocks until the login completes**, for up to 10 minutes — it does not return when the window opens. Finish signing in in the browser window that appeared and the call returns on its own.
 
-Two things to expect before it starts: every live browser session is closed, and the stored Chrome profile is deleted and relaunched. Work in flight is ended. That is why the tool is annotated `destructiveHint: true`, and why a client that gates destructive tools will ask first.
+If the current login still works, the call returns at once and nothing changes. Otherwise the login happens in a separate profile; only when it has succeeded are live sessions closed and the old login replaced. Cancelling leaves everything as it was. While other calls are running it fails with `BUSY` instead of ending them.
 
 ## `report` Studio output returns "not yet implemented"
 
@@ -207,6 +193,6 @@ Working as intended. Eight of the nine Studio output types are implemented — `
 
 ## `get_studio_output_status` keeps returning `not_started`
 
-Mid-generation status reporting is only partly reliable. The server records the generations **it** starts, so a repeat `generate_studio_output` on the same session returns `in_progress` instead of starting a duplicate, and it also looks for an in-progress tile in the page. That record is per-session and expires after 30 minutes, so a generation started elsewhere — the NotebookLM web UI, another process, or a different session of this server — can read as `not_started` until its tile appears.
+Mid-generation status reporting is only partly reliable. The server remembers the generations **it** starts, per notebook and in every session, for 30 minutes, and it also looks for an in-progress tile in the page. A generation started elsewhere — the NotebookLM web UI, another process, or before a restart — can read as `not_started` until its tile appears.
 
-Keep polling, roughly every 30 s, and reuse the `session_id` the generate call returned. Do **not** re-trigger: a real generation takes several minutes (about 7 was measured live), and a second trigger can produce a duplicate.
+Keep polling, roughly every 30 s. Do **not** re-trigger: a real generation takes several minutes (about 7 was measured live), and a second trigger can produce a duplicate.

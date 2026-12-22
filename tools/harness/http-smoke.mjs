@@ -26,6 +26,8 @@ const post = async (body, headers = {}) => {
   // The 2026-07-28 revision requires the method to be echoed in a header
   // (SEP-2243); the server rejects a mismatch/absence with 400 by design.
   if (body?.method && !("Mcp-Method" in headers)) headers["Mcp-Method"] = body.method;
+  // It also requires the protocol version in a header, matching the body.
+  if (body?.params?._meta) headers["MCP-Protocol-Version"] = "2026-07-28";
   const res = await fetch(`http://127.0.0.1:${PORT}/mcp`, {
     method: "POST",
     headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers },
@@ -64,7 +66,7 @@ if (up) {
   const disc = await post({ jsonrpc: "2.0", id: 1, method: "server/discover", params: { _meta: META } });
   ok(
     "modern server/discover → 2026-07-28",
-    disc.text.includes("2026-07-28"),
+    disc.status === 200 && disc.text.includes("2026-07-28"),
     `${disc.status} ${disc.text.slice(0, 120)}`
   );
 

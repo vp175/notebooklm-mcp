@@ -1,29 +1,12 @@
-/**
- * Stealth utilities for human-like browser behavior
- *
- * This module provides functions to simulate realistic human interactions:
- * - Human-like typing (speed configurable via CONFIG.typingWpmMin/Max)
- * - Realistic mouse movements (Bezier curves with jitter)
- * - Random delays (normal distribution)
- * - Smooth scrolling
- * - Reading pauses
- *
- * Based on the Python implementation from stealth_utils.py
- */
+/** Typing, clicking and pausing the way a person does. Speeds come from CONFIG. */
 
 import type { Page } from "patchright";
 import { CONFIG } from "../config.js";
+import { sleep } from "./async.js";
 
 // ============================================================================
 // Helper Functions
 // ============================================================================
-
-/**
- * Sleep for specified milliseconds
- */
-export async function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 /**
  * Generate random integer between min and max (inclusive)
@@ -37,14 +20,6 @@ export function randomInt(min: number, max: number): number {
  */
 export function randomFloat(min: number, max: number): number {
   return Math.random() * (max - min) + min;
-}
-
-/**
- * Generate random character (for typos)
- */
-export function randomChar(): string {
-  const chars = "qwertyuiopasdfghjklzxcvbnm";
-  return chars[randomInt(0, chars.length - 1)];
 }
 
 /**
@@ -98,98 +73,39 @@ export async function randomDelay(minMs?: number, maxMs?: number): Promise<void>
 // ============================================================================
 
 /**
- * Type text in a human-like manner with variable speed and optional typos
+ * Replace the content of `selector` with `text`, typing like a person.
  *
- * Simulates realistic typing patterns:
- * - Variable speed (45-65 WPM by default)
- * - Occasional typos (2% chance)
- * - Longer pauses after punctuation
- * - Realistic character delays
- *
- * @param page Playwright page instance
- * @param selector CSS selector of input element
- * @param text Text to type
- * @param options Typing options (wpm, withTypos)
+ * At most `CONFIG.typingMaxMs` is spent on individual keystrokes; the rest is
+ * inserted in one go, the way people paste a long prompt. Control characters
+ * are always inserted, never pressed: a typed newline would submit the form
+ * halfway through the text, and a typed tab would leave the field.
  */
-export async function humanType(
-  page: Page,
-  selector: string,
-  text: string,
-  options: {
-    wpm?: number;
-    withTypos?: boolean;
-  } = {}
-): Promise<void> {
+export async function humanType(page: Page, selector: string, text: string): Promise<void> {
   if (!CONFIG.stealthEnabled || !CONFIG.stealthHumanTyping) {
-    // Fast typing without stealth
     await page.fill(selector, text);
     return;
   }
 
-  const wpm = options.wpm ?? randomInt(CONFIG.typingWpmMin, CONFIG.typingWpmMax);
-  const withTypos = options.withTypos ?? true;
-
-  // Calculate average delay per character (in ms)
-  // WPM = (characters / 5) / minutes
-  // Average word length ~5 characters
-  const charsPerMinute = wpm * 5;
-  const avgDelayMs = (60 * 1000) / charsPerMinute;
-
-  // Clear existing text first
   await page.fill(selector, "");
-  await randomDelay(30, 80);
-
-  // Click to focus
   await page.click(selector);
-  await randomDelay(20, 60);
+  await randomDelay(30, 100);
 
-  // Type each character
-  let currentText = "";
-  let i = 0;
+  const min = Math.max(1, Math.min(CONFIG.typingWpmMin, CONFIG.typingWpmMax));
+  const max = Math.max(min, CONFIG.typingWpmMax);
+  // An average word is five characters.
+  const msPerChar = 60_000 / (randomInt(min, max) * 5);
+  const deadline = Date.now() + CONFIG.typingMaxMs;
 
-  while (i < text.length) {
-    const char = text[i];
-
-    // Simulate very rare typo (0.3% chance) and shorter correction
-    if (withTypos && Math.random() < 0.003 && i > 0) {
-      // Type wrong character
-      const wrongChar = randomChar();
-      currentText += wrongChar;
-      await page.fill(selector, currentText);
-
-      // Shorter notice window for faster typing
-      const noticeDelay = randomFloat(avgDelayMs * 0.6, avgDelayMs * 1.1);
-      await sleep(noticeDelay);
-
-      // Backspace
-      currentText = currentText.slice(0, -1);
-      await page.fill(selector, currentText);
-      await randomDelay(20, 60);
-    }
-
-    // Type correct character
-    currentText += char;
-    await page.fill(selector, currentText);
-
-    // Variable delay between characters – tuned for faster but still human-like typing
-    let delay: number;
-    if (char === "." || char === "!" || char === "?") {
-      delay = randomFloat(avgDelayMs * 1.05, avgDelayMs * 1.4);
-    } else if (char === " ") {
-      delay = randomFloat(avgDelayMs * 0.5, avgDelayMs * 0.9);
-    } else if (char === ",") {
-      delay = randomFloat(avgDelayMs * 0.9, avgDelayMs * 1.2);
-    } else {
-      // Normal character
-      const variation = randomFloat(0.5, 0.9);
-      delay = avgDelayMs * variation;
-    }
-
-    await sleep(delay);
-    i++;
+  const chars = Array.from(text);
+  let typed = 0;
+  for (; typed < chars.length && Date.now() < deadline; typed++) {
+    const char = chars[typed];
+    if (/\p{Cc}/u.test(char)) await page.keyboard.insertText(char);
+    else await page.keyboard.type(char);
+    const pause = /[.!?,]/.test(char) ? randomFloat(1, 1.4) : randomFloat(0.5, 0.9);
+    await sleep(msPerChar * pause);
   }
-
-  // Small delay after finishing typing
+  if (typed < chars.length) await page.keyboard.insertText(chars.slice(typed).join(""));
   await randomDelay(50, 120);
 }
 

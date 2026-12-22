@@ -1,6 +1,6 @@
 {
   "name": "notebooklm-mcp",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "description": "MCP server for Google NotebookLM — chat, source ingestion, audio overviews, citations, stdio + Streamable-HTTP transports.",
   "type": "module",
   "bin": {
@@ -12,12 +12,13 @@
     "watch": "tsc --watch",
     "dev": "tsx watch src/index.ts",
     "prepare": "npm run build",
-    "test": "tsx src/index.ts",
-    "lint": "eslint src",
-    "lint:fix": "eslint src --fix",
-    "format": "prettier --write src",
-    "format:check": "prettier --check src",
-    "check": "npm run format:check && npm run lint && npm run build"
+    "test": "tsx --test --test-concurrency=4 \"test/*.test.ts\"",
+    "lint": "eslint src test",
+    "lint:fix": "eslint src test --fix",
+    "format": "prettier --write src test",
+    "format:check": "prettier --check src test",
+    "check": "npm run format:check && npm run lint && npm run typecheck:test && npm run build",
+    "typecheck:test": "tsc -p test/tsconfig.json"
   },
   "keywords": [
     "mcp",
@@ -43,16 +44,15 @@
     "docs"
   ],
   "dependencies": {
-    "@modelcontextprotocol/server": "2.0.0",
+    "@modelcontextprotocol/server": "^2.6.0",
     "dotenv": "^16.4.0",
     "env-paths": "^3.0.0",
     "globby": "^14.1.0",
-    "patchright": "^1.48.2",
-    "zod": "4.4.3"
+    "patchright": "^1.48.2"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@modelcontextprotocol/client": "2.0.0",
+    "@modelcontextprotocol/client": "^2.6.0",
     "@types/node": "^20.11.0",
     "eslint": "^10.2.1",
     "prettier": "^3.8.3",
@@ -61,6 +61,6 @@
     "typescript-eslint": "^8.59.1"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.3.0"
   }
 }

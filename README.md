@@ -29,7 +29,7 @@ MCP server for Google NotebookLM — now served from `notebook.google.com` as "G
 
 ## Requirements & Platform Support
 
-- **Node.js** ≥ 18.
+- **Node.js** ≥ 20.3.
 - **Chrome** (stable channel) preferred. The bundled Patchright Chromium is used as a fallback when Chrome refuses to launch — set `BROWSER_CHANNEL=chromium` to force it.
 - **Linux / macOS / Windows.**
 - **WSL2 + WSLg** (Windows 11+) is fully supported. WSL1 cannot launch a Chromium and is not supported — upgrade to WSL2.
@@ -171,8 +171,8 @@ Profile location (env-paths):
 
 Auth tools:
 
-- `setup_auth` — first-time login. Pass `show_browser=true` (the default for setup) to see the window. **The call blocks until the login completes**, for up to 10 minutes; it does not return as soon as the window opens. It is annotated `destructiveHint: true` because it closes every live browser session and replaces the stored Chrome profile before starting — work in flight is ended.
-- `re_auth` — wipe stored auth and start over. Use when switching Google accounts or when authentication is broken. Same blocking, same `destructiveHint: true`.
+- `setup_auth` — first-time login. Pass `show_browser=true` (the default for setup) to see the window. **The call blocks until the login completes**, for up to 10 minutes; it does not return as soon as the window opens. If you are already signed in it returns at once. An earlier login is replaced only after the new one has succeeded.
+- `re_auth` — sign in afresh, to switch Google accounts or when authentication is broken. Blocks like `setup_auth`; the current login stays until the new one has succeeded.
 - `cleanup_data` — full cleanup with categorised preview. Pass `preserve_library=true` to keep `library.json` while wiping browser state. Deletion is confined to an allow-list of this server's own directories; it never touches the MCP client's project/session directories or the OS Trash, and categories flagged optional (editor MCP logs) are previewed but not deleted. See [`docs/tools.md`](./docs/tools.md#cleanup_data).
 
 To force a visible browser, pass `show_browser=true` on the tool call — it exists on 11 tools (see [`docs/configuration.md`](./docs/configuration.md#per-call-browser-options) for the list). `browser_options.show=true` does the same on the three tools that take `browser_options`.
@@ -193,8 +193,8 @@ npx notebooklm-mcp@latest
 
 ```bash
 npx notebooklm-mcp@latest --transport http --port 3000
-# bind to all interfaces:
-npx notebooklm-mcp@latest --transport http --port 3000 --host 0.0.0.0
+# bind to all interfaces (a token is required then):
+NOTEBOOKLM_HTTP_TOKEN=<long random value> npx notebooklm-mcp@latest --transport http --port 3000 --host 0.0.0.0
 ```
 
 Equivalent env vars: `NOTEBOOKLM_TRANSPORT=http`, `NOTEBOOKLM_PORT=3000`, `NOTEBOOKLM_HOST=0.0.0.0`.
@@ -204,13 +204,11 @@ Routes:
 | Method | Path | Purpose |
 |---|---|---|
 | `POST` | `/mcp` | JSON-RPC requests/responses |
-| `GET` | `/mcp` | SSE stream (uses `Mcp-Session-Id` header) |
-| `DELETE` | `/mcp` | Terminate a session |
 | `GET` | `/healthz` | Liveness probe |
 
-The server uses the MCP SDK's `StreamableHTTPServerTransport`, which manages session lifecycle through the `Mcp-Session-Id` response/request header. A new session is created when the first `POST /mcp` body is an `initialize` request; from then on the client must echo the returned `Mcp-Session-Id` on every request. Each session gets its **own** MCP `Server` instance — the SDK binds a `Server` to exactly one transport, so sharing one made the second concurrent client fail with "already connected" and receive a 500. Sessions share the underlying managers (browser context, sessions, library).
+Each request stands alone; no session header is needed. All clients share one browser, its sessions and the library.
 
-**Security: the HTTP transport has no authentication and no `Host`/`Origin` validation.** Anything that can reach the port can drive the server — read your notebooks, spend your daily quota, and call `cleanup_data`. There is no token check, no allow-list, and no DNS-rebinding protection. Default host is `127.0.0.1`; keep it there, or put it behind a reverse proxy that authenticates. Do not bind `0.0.0.0` on a network you do not fully control.
+**Security:** whoever can use the port can use your signed-in Google session. The server listens on `127.0.0.1` by default, checks the `Host` and `Origin` of every request, and refuses to listen elsewhere without `NOTEBOOKLM_HTTP_TOKEN`.
 
 Full route list and limits: [`docs/usage-guide.md`](./docs/usage-guide.md#http-transport-for-n8n--zapier).
 
@@ -267,7 +265,7 @@ The 4 structured-kind types each render their completed-content viewer inside a 
 | `download_studio_output` | Save a completed **file-kind** output (`audio`, `video`, `slides`, `infographic`) to `destination_dir`. `report` is not a file kind — its menu offers "Export to Docs/Sheets" rather than a browser download — so it is not accepted here. |
 | `get_studio_output_content` | Extract a completed **structured-kind** output (`mindmap`, `datatable`, `quiz`, `flashcards`) as JSON. |
 
-All eight browser-touching Studio/source tools (`add_source`, the three audio tools, the four Studio tools) also return `data.session_id` — the session that did the work. They create one when you do not pass `session_id`, so without this the session was invisible and leaked until the idle timeout; pass it to `close_session`, or reuse it on the next call.
+All eight browser-touching Studio/source tools (`add_source`, the three audio tools, the four Studio tools) also return `data.session_id` — the session that did the work. Without a `session_id` they use an idle session on that notebook, or open one.
 
 ### Library
 
@@ -289,7 +287,7 @@ All eight browser-touching Studio/source tools (`add_source`, the three audio to
 |---|---|
 | `list_sessions` | List active browser sessions with age + message count. |
 | `close_session` | Close one session by `session_id`. |
-| `reset_session` | Reset chat history while keeping the same `session_id`. |
+| `reset_session` | Reload a session's notebook under the same `session_id`; drops a pending question. |
 
 ### System
 
@@ -297,7 +295,7 @@ All eight browser-touching Studio/source tools (`add_source`, the three audio to
 |---|---|
 | `get_health` | Auth state, session count, configuration snapshot, troubleshooting hint. |
 | `setup_auth` | First-time interactive Google login. |
-| `re_auth` | Wipe auth + log in again. |
+| `re_auth` | Log in again or switch accounts. |
 | `cleanup_data` | Categorised preview + delete of all stored data. `preserve_library=true` keeps `library.json`. |
 
 Resources (read-only): `notebooklm://library`, `notebooklm://library/{id}`, `notebooklm://metadata` (deprecated, kept for backward compat).
@@ -446,6 +444,7 @@ All configuration is via environment variables and tool parameters. There is no 
 | `NOTEBOOKLM_TRANSPORT` | `stdio` | `stdio` or `http`. |
 | `NOTEBOOKLM_PORT` | `3000` | HTTP port. |
 | `NOTEBOOKLM_HOST` | `127.0.0.1` | HTTP bind address. |
+| `NOTEBOOKLM_HTTP_TOKEN` | _(unset)_ | Bearer token for HTTP clients. Required when not listening on loopback. |
 | `NOTEBOOKLM_ACCOUNT` | _(unset)_ | Multi-account profile slug. |
 | `NOTEBOOKLM_PROFILE` | `full` | Tool profile (`minimal` / `standard` / `full`). |
 | `NOTEBOOKLM_DISABLED_TOOLS` | _(unset)_ | Comma-separated tool names to suppress. |
@@ -461,23 +460,30 @@ All configuration is via environment variables and tool parameters. There is no 
 ```bash
 npm run build      # tsc + chmod +x dist/index.js
 npm run dev        # tsx watch src/index.ts
-npm run lint       # eslint src
-npm run format     # prettier --write src
-npm run check      # format:check + lint + build
+npm run lint       # eslint
+npm run format     # prettier --write
+npm run check      # formatting, lint, types and build
+npm test           # server against a simulated NotebookLM in real Chromium (~70 s, Node 22+)
 ```
 
 The build is type-safe with no `any` casts; DOM types are enabled for in-page evaluations.
 
 Source layout:
 
-- `src/index.ts` — CLI parsing, MCP wiring, transport selection
-- `src/transport/http.ts` — Streamable-HTTP transport
+- `src/index.ts` — entry point: options, transport, shutdown
+- `src/server.ts` — MCP wiring: dispatch, results, errors, progress
+- `src/transport/` — transport options and Streamable-HTTP transport
+- `src/session/` — which tab a call runs on, and everything that happens in it
+- `src/browser/` — launching Chrome and detecting dead pages
 - `src/tools/definitions/` — tool schemas
 - `src/tools/handlers.ts` — tool implementations
 - `src/notebooklm/` — selectors and DOM logic
 - `src/auth/` — auth manager + account switcher
 - `src/library/` — local notebook library
 - `src/utils/` — settings, logger, disclaimer, cli-handler
+- `test/` — automated tests; `tools/harness/` — checks against a live account
+
+The automated tests replace Google's pages with a simulation, so they cannot notice that Google changed the real ones. Run [`tools/harness`](./tools/harness/README.md) for that.
 
 ---
 
@@ -502,7 +508,20 @@ v2 changes the following defaults — adjust if you depended on v1 behaviour:
 
 ---
 
-## Unreleased (local fork)
+## New in 3.0
+
+- **Parallel use is safe.** Questions sent at once never mix up answers, open several browsers or end each other's sessions.
+- **A working login is never lost.** A new sign-in replaces the old one only after it has succeeded, and a login stays valid as long as Google's cookies do.
+- **Slow answers can be collected later** without asking, and paying for, the question twice. Calls can be cancelled and show progress.
+- **Clear errors**: every failure is flagged and says whether to retry and what to do next.
+- **HTTP is protected** by origin checks and an optional token, which is mandatory outside `127.0.0.1`.
+- **Less context used**: tool descriptions and instructions are 40% shorter.
+
+Details and breaking changes: [CHANGELOG.md](./CHANGELOG.md).
+
+---
+
+## Earlier changes in this fork
 
 This fork sits on top of upstream v2.0.0 and adds protocol-layer fixes plus a Studio-output engine. Not published as a release — run it from source (see [Install](#install)).
 
@@ -512,12 +531,12 @@ This fork sits on top of upstream v2.0.0 and adds protocol-layer fixes plus a St
 - **Implemented the two previously dead-referenced prompts**, `notebooklm.auth-setup` and `notebooklm.auth-repair` — the `prompts: {}` capability was declared and tool descriptions pointed at them, but no `ListPromptsRequestSchema`/`GetPromptRequestSchema` handler was ever registered, so calling either failed.
 - **`structuredContent`/`outputSchema`** added to tool results that declare an output schema, with `isError` set correctly when those tools fail.
 - **Progress notifications actually fire.** The progress token was read from `arguments._meta.progressToken`, which no compliant client populates; it is read from `params._meta` now, with the old location kept as a tolerated fallback.
-- **HTTP transport: one `Server` per session.** The SDK binds a `Server` to exactly one transport, so re-using a single instance made the second concurrent HTTP client fail with "already connected" and receive a 500 — the multi-session support the transport advertised did not exist.
+- **HTTP transport: one `Server` per exchange.** The SDK binds a `Server` to exactly one transport, so re-using a single instance made the second concurrent HTTP client fail with "already connected" and receive a 500 — the multi-session support the transport advertised did not exist.
 
 **Argument validation and dispatch**
 
 - **Tool-call arguments are validated against each tool's `inputSchema` before dispatch.** The low-level `Server` does not do this, so every `required` array the server published was advisory: `add_notebook` accepted a call with no `description`/`topics` and wrote a half-empty library entry, and `get_studio_output_status` read `args.output_type` outside its own try/catch and surfaced a raw `TypeError`. A missing or mistyped argument now returns a clear message. Unknown extra properties are still tolerated.
-- **Tools hidden by the active profile can no longer be invoked by name.** Filtering previously applied only to `tools/list`, leaving every "disabled" tool fully callable — the profile setting was cosmetic. Both an out-of-profile and an unknown tool name now return a JSON-RPC `MethodNotFound` error rather than a success-shaped failure payload.
+- **Tools hidden by the active profile can no longer be invoked by name.** Filtering previously applied only to `tools/list`, leaving every "disabled" tool fully callable — the profile setting was cosmetic. Both an out-of-profile and an unknown tool name now return a JSON-RPC error rather than a success-shaped failure payload.
 - **Tool dispatch refactor**: replaced a large switch statement with a handler map. `BrowserSession` gained a shared `withRecovery()` helper, used by `ask` (behind `ask_question`), `reset` (behind `reset_session`), and every audio/Studio call.
 
 **Session and notebook targeting**

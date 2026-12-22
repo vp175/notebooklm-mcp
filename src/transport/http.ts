@@ -19,12 +19,15 @@
  *   DELETE /mcp     — session termination (same caveat)
  *   GET    /healthz — liveness probe
  *
- * SECURITY: this transport has NO authentication and performs NO Host or
- * Origin validation. Bind it to localhost, or put it behind a proxy that
- * authenticates — anything that can reach the port can drive the signed-in
- * browser this server automates.
+ * SECURITY: whoever can talk to this server can use the signed-in browser.
+ * - Host and Origin are checked on every request, so a web page the user
+ *   visits cannot reach a server on their own machine (DNS rebinding).
+ * - With a token configured, requests must carry it. It is mandatory when
+ *   listening on anything but loopback (see options.ts).
+ * - Request bodies are limited in size.
  */
 
+import { createHash, timingSafeEqual } from "node:crypto";
 import {
   createServer,
   type IncomingMessage,
@@ -33,14 +36,24 @@ import {
 } from "node:http";
 import {
   createMcpHandler,
+  hostHeaderValidationResponse,
+  localhostAllowedHostnames,
+  originValidationResponse,
   type McpHttpHandler,
   type McpServerFactory,
 } from "@modelcontextprotocol/server";
 import { log } from "../utils/logger.js";
 
+/** Room for a large pasted-text source. */
+const MAX_BODY_BYTES = 8 * 1024 * 1024;
+
 export interface HttpTransportOptions {
   port: number;
-  host?: string;
+  host: string;
+  /** Required as `Authorization: Bearer <token>` when set. */
+  token?: string;
+  /** Host names clients may use besides loopback and `host`. */
+  allowedHosts?: readonly string[];
   /** Builds one MCP server instance. Called per exchange by the SDK handler. */
   factory: McpServerFactory;
 }
@@ -50,6 +63,19 @@ export interface HttpTransportHandle {
   close: () => Promise<void>;
 }
 
+export function isLoopbackHost(host: string): boolean {
+  return host === "localhost" || host === "::1" || /^127\.\d+\.\d+\.\d+$/.test(host);
+}
+
+class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string
+  ) {
+    super(message);
+  }
+}
+
 export async function startHttpTransport(opts: HttpTransportOptions): Promise<HttpTransportHandle> {
   const handler: McpHttpHandler = createMcpHandler(opts.factory, {
     // Keep serving 2025-era clients: this server is registered in clients that
@@ -57,33 +83,41 @@ export async function startHttpTransport(opts: HttpTransportOptions): Promise<Ht
     legacy: "stateless",
     onerror: (error) => log.warning(`⚠️  [HTTP] ${error.message}`),
   });
+  const hosts = [...localhostAllowedHostnames(), opts.host, ...(opts.allowedHosts ?? [])];
 
   const server = createServer((req, res) => {
-    void handleRequest(req, res, handler).catch((err) => {
-      log.error(`❌ [HTTP] Unhandled request error: ${err}`);
-      if (!res.headersSent) {
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "internal server error" }));
+    handleRequest(req, res, handler, hosts, opts.token).catch((error: unknown) => {
+      if (!(error instanceof HttpError)) log.error(`❌ [HTTP] Request failed: ${error}`);
+      if (res.headersSent) {
+        res.destroy();
+        return;
       }
+      const status = error instanceof HttpError ? error.status : 500;
+      const message = error instanceof HttpError ? error.message : "internal server error";
+      if (status === 401) res.setHeader("WWW-Authenticate", "Bearer");
+      sendJson(res, status, { error: message });
     });
   });
 
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
-    server.listen(opts.port, opts.host ?? "127.0.0.1", () => {
+    server.listen(opts.port, opts.host, () => {
       server.off("error", reject);
-      log.success(
-        `🌐 HTTP transport listening on http://${opts.host ?? "127.0.0.1"}:${opts.port}/mcp`
-      );
-      log.warning("  ⚠️  No authentication and no Host/Origin checks — keep this on localhost.");
       resolve();
     });
   });
+  const address = server.address();
+  const port = typeof address === "object" && address ? address.port : opts.port;
+  log.success(
+    `🌐 Listening on http://${opts.host.includes(":") ? `[${opts.host}]` : opts.host}:${port}/mcp ` +
+      `(${opts.token ? "token required" : "no token; local connections only"})`
+  );
 
   return {
     server,
     close: async () => {
       await handler.close();
+      server.closeAllConnections();
       await new Promise<void>((resolve, reject) =>
         server.close((err) => (err ? reject(err) : resolve()))
       );
@@ -94,53 +128,78 @@ export async function startHttpTransport(opts: HttpTransportOptions): Promise<Ht
 async function handleRequest(
   req: IncomingMessage,
   res: ServerResponse,
-  handler: McpHttpHandler
+  handler: McpHttpHandler,
+  hosts: string[],
+  token: string | undefined
 ): Promise<void> {
-  const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
-
+  const url = new URL(req.url ?? "/", "http://localhost");
   if (url.pathname === "/healthz" && req.method === "GET") {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ status: "ok", protocol: "mcp-streamable-http" }));
+    sendJson(res, 200, { status: "ok", protocol: "mcp-streamable-http" });
     return;
   }
 
-  if (url.pathname !== "/mcp") {
-    res.writeHead(404, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ error: "not found", expected: "/mcp" }));
+  // Headers only: nothing is read from an unchecked client.
+  const probe = new Request(url, { headers: toHeaders(req) });
+  const refused =
+    hostHeaderValidationResponse(probe, hosts) ?? originValidationResponse(probe, hosts);
+  if (refused) {
+    await writeWebResponse(res, refused);
     return;
   }
+  if (token && !hasToken(req, token)) throw new HttpError(401, "missing or wrong bearer token");
+  if (url.pathname !== "/mcp") throw new HttpError(404, "not found; the endpoint is /mcp");
 
-  const response = await handler.fetch(await toWebRequest(req, url));
-  await writeWebResponse(res, response);
+  await writeWebResponse(res, await handler.fetch(await toWebRequest(req, res, url)));
 }
 
-/** Adapt a `node:http` request to the web-standard `Request` the SDK takes. */
-async function toWebRequest(req: IncomingMessage, url: URL): Promise<Request> {
+function hasToken(req: IncomingMessage, token: string): boolean {
+  const sent = /^Bearer (.+)$/i.exec(req.headers.authorization ?? "")?.[1] ?? "";
+  // Hashing gives equal lengths, so the comparison reveals nothing by timing.
+  const digest = (text: string) => createHash("sha256").update(text).digest();
+  return timingSafeEqual(digest(sent), digest(token));
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  res.writeHead(status, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(body));
+}
+
+function toHeaders(req: IncomingMessage): Headers {
   const headers = new Headers();
   for (const [key, value] of Object.entries(req.headers)) {
-    if (value === undefined) continue;
-    if (Array.isArray(value)) {
-      for (const v of value) headers.append(key, v);
-    } else {
-      headers.set(key, value);
+    for (const v of Array.isArray(value) ? value : [value]) {
+      if (v !== undefined) headers.append(key, v);
     }
   }
+  return headers;
+}
 
+/**
+ * Adapt a `node:http` request to the web-standard `Request` the SDK takes. Its
+ * signal aborts when the client disconnects, which cancels the running call.
+ */
+async function toWebRequest(req: IncomingMessage, res: ServerResponse, url: URL): Promise<Request> {
+  const gone = new AbortController();
+  res.once("close", () => {
+    if (!res.writableFinished) gone.abort();
+  });
   const method = req.method ?? "GET";
-  const hasBody = method !== "GET" && method !== "HEAD";
-  const body = hasBody ? await readBody(req) : undefined;
-
-  return new Request(url.toString(), {
+  const body = method === "GET" || method === "HEAD" ? undefined : await readBody(req);
+  return new Request(url, {
     method,
-    headers,
-    ...(body !== undefined && body.length > 0 ? { body: new Uint8Array(body) } : {}),
+    headers: toHeaders(req),
+    signal: gone.signal,
+    ...(body?.length ? { body: new Uint8Array(body) } : {}),
   });
 }
 
 async function readBody(req: IncomingMessage): Promise<Buffer> {
   const chunks: Buffer[] = [];
-  for await (const chunk of req) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  let size = 0;
+  for await (const chunk of req as AsyncIterable<Buffer>) {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) throw new HttpError(413, "request body too large");
+    chunks.push(chunk);
   }
   return Buffer.concat(chunks);
 }

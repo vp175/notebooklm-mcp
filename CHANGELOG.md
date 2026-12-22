@@ -5,7 +5,73 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.0.0] - 2026-12-22
+
+A rewrite of the core: sessions, sign-in, answer handling, dispatch and the
+HTTP transport. All 25 tools keep their names and arguments. The NotebookLM
+selectors are unchanged.
+
+### Breaking
+
+- **Every failed call has `isError: true`**, plus `code`, `retryable` and
+  usually `next_step`. Before, only five tools set the flag.
+- **HTTP**: listening on anything but loopback requires `NOTEBOOKLM_HTTP_TOKEN`.
+  Requests with a foreign `Host` or `Origin` are refused
+  (`NOTEBOOKLM_ALLOWED_HOSTS` adds names). Bodies over 8 MB are refused.
+- An unknown `--transport` or an invalid port is an error instead of being
+  ignored.
+- An unknown or hidden tool is rejected with `InvalidParams` (-32602), as the
+  MCP specification says, instead of `MethodNotFound`.
+- Calls that would end other calls (`setup_auth`, `re_auth`, `cleanup_data`,
+  switching the window mode) fail with `BUSY` while those are running.
+- Node.js 20.3 or later is required.
+
+### Fixed
+
+- Parallel first calls each launched a browser, and one was left running.
+- Two questions at once in one session both returned the first one's answer,
+  reported as success. They now run one after the other.
+- A long question was typed key by key: 600 characters took about 30 seconds.
+- An answer that paused mid-sentence was returned incomplete.
+- An answer that merely mentioned quotas or limits could be thrown away as a
+  rate-limit error, while a real limit shown outside the chat was noticed late.
+- A question longer than the chat box was cut off silently.
+- Losing the sign-in halfway looked like a slow answer until the timeout.
+- A login was declared expired after 24 hours although its cookies were valid.
+- A failed or cancelled sign-in deleted the login that still worked.
+- Automatic login did not get past the password page.
+- `cleanup_data` deleted the profile of a running browser, and the next save
+  brought the deleted library back.
+- One call's browser options could affect other calls.
+- Closing a session left its running call going, on a session nobody could see.
+- Showing the browser during a question ended that question.
+- The browser reported Berlin as its time zone. It is now the machine's own.
+- A generation started in one session was unknown in others, so it could be
+  started twice.
+- Notebooks added through another MCP client did not show up until a restart.
+- Startup cleanup could delete the private profile of another running server.
+
+### Added
+
+- `ANSWER_PENDING`: an answer that is not ready in time can be collected later
+  by repeating the question in the same session, without a second query.
+- `timeout_ms` on `ask_question`; `busy` and `pending_question` in
+  `list_sessions`; `version` in `get_health`.
+- Cancelling a call stops it. Progress values increase, and long waits are
+  reported regularly.
+- The browser closes when no session has been used for `SESSION_TIMEOUT`.
+- `TYPING_MAX_MS`, `BROWSER_TIMEZONE`, `NOTEBOOKLM_HTTP_TOKEN` and
+  `NOTEBOOKLM_ALLOWED_HOSTS`.
+- `npm test`: runs the server against a simulated NotebookLM and Google
+  sign-in in real Chromium.
+
+### Changed
+
+- Tool descriptions and server instructions are 40% shorter.
+- Tools that do not use the chat reuse an idle session on the same notebook.
+- MCP SDK 2.6; all known vulnerabilities in dependencies resolved.
+
+## Fork work before 3.0.0
 
 Fork of upstream v2.0.0. A multi-agent review pass over the whole server, the
 generic Studio-output engine, and a move to **MCP protocol revision

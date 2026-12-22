@@ -33,11 +33,12 @@ Subdirectories under `dataDir`:
 |---|---|---|---|
 | `HEADLESS` | bool | `true` | Run Chrome headless. Per-call override via `show_browser` or `browser_options.show`. |
 | `BROWSER_TIMEOUT` | int (ms) | `30000` | Per-action browser timeout. Per-call override via `browser_options.timeout_ms`. |
-| `ANSWER_TIMEOUT_MS` | int (ms) | `600000` | Hard ceiling on the wait for a NotebookLM answer. **Env-only** — see the note below. |
+| `ANSWER_TIMEOUT_MS` | int (ms) | `600000` | How long to wait for a NotebookLM answer. Per-call override via `ask_question`'s `timeout_ms`. |
+| `BROWSER_TIMEZONE` | string | _(the machine's own)_ | Time zone the browser reports, e.g. `Asia/Kolkata`. |
 | `NOTEBOOKLM_BROWSER_CHANNEL` | enum | `chrome` | `chrome` or `chromium`. `chromium` forces the bundled Patchright build. |
 | `BROWSER_CHANNEL` | enum | _(fallback for the above)_ | Same meaning. `NOTEBOOKLM_BROWSER_CHANNEL` is read first; `BROWSER_CHANNEL` applies only when it is unset. Any value other than `chromium` resolves to `chrome`. |
 
-`browser_options.timeout_ms` sets `BROWSER_TIMEOUT` (the per-action timeout), **not** the answer wait. The answer wait reads `ANSWER_TIMEOUT_MS` only, so there is no per-call way to lengthen it — set the env var when starting the server.
+`browser_options.timeout_ms` sets `BROWSER_TIMEOUT` (page loading), **not** the answer wait; use the top-level `timeout_ms` of `ask_question` for that. An answer that is not ready in time is not lost: ask the same question again with the same `session_id` to collect it.
 
 ## Stealth
 
@@ -49,6 +50,7 @@ Subdirectories under `dataDir`:
 | `STEALTH_MOUSE_MOVEMENTS` | bool | `true` | Realistic mouse motion before click. |
 | `TYPING_WPM_MIN` | int | `160` | Minimum typing speed. |
 | `TYPING_WPM_MAX` | int | `240` | Maximum typing speed. |
+| `TYPING_MAX_MS` | int (ms) | `4000` | Longest time spent typing one question key by key. The rest is inserted at once, like a paste. |
 | `MIN_DELAY_MS` | int | `100` | Minimum action delay. |
 | `MAX_DELAY_MS` | int | `400` | Maximum action delay. |
 
@@ -57,7 +59,7 @@ Subdirectories under `dataDir`:
 | Variable | Type | Default | Purpose |
 |---|---|---|---|
 | `MAX_SESSIONS` | int | `10` | Concurrent browser sessions. |
-| `SESSION_TIMEOUT` | int (s) | `900` | Idle seconds before a session is GC-ed. |
+| `SESSION_TIMEOUT` | int (s) | `900` | Idle seconds before a session is closed. When none is left, the browser closes too. |
 
 ## Authentication (auto-login, optional)
 
@@ -96,10 +98,12 @@ Slug rules: `[a-z0-9][a-z0-9-_]{0,30}`, case-insensitive (lowercased internally)
 | `NOTEBOOKLM_TRANSPORT` | enum | `stdio` | `stdio` or `http`. Overrides the `--transport` flag — see below. |
 | `NOTEBOOKLM_PORT` | int | `3000` | HTTP port. Overrides `--port`. |
 | `NOTEBOOKLM_HOST` | string | `127.0.0.1` | HTTP bind address. Overrides `--host`. |
+| `NOTEBOOKLM_HTTP_TOKEN` | string | _(unset)_ | When set, every request must send `Authorization: Bearer <token>`. **Required** when the bind address is not loopback. |
+| `NOTEBOOKLM_ALLOWED_HOSTS` | csv | _(unset)_ | Extra host names clients use to reach the server, e.g. a reverse proxy's or `host.docker.internal`. |
 
-These three env vars are applied **after** the command line, so the env var wins when both are set — the opposite of the usual precedence, and the opposite of `--account`, where the flag wins over `NOTEBOOKLM_ACCOUNT`.
+`NOTEBOOKLM_TRANSPORT`, `NOTEBOOKLM_PORT` and `NOTEBOOKLM_HOST` are applied **after** the command line, so the env var wins when both are set — the opposite of the usual precedence, and the opposite of `--account`, where the flag wins over `NOTEBOOKLM_ACCOUNT`.
 
-The HTTP transport has **no authentication and no `Host`/`Origin` validation**. Keep `NOTEBOOKLM_HOST` at `127.0.0.1` or put the server behind an authenticating proxy — see [`usage-guide.md`](./usage-guide.md#http-transport-for-n8n--zapier).
+The server checks the `Host` and `Origin` of every request and refuses to start on a non-loopback address without a token. A transport or port it does not understand is an error, not silently replaced. See [`usage-guide.md`](./usage-guide.md#http-transport-for-n8n--zapier).
 
 ## Profiles & tool filtering
 
@@ -108,7 +112,7 @@ The HTTP transport has **no authentication and no `Host`/`Origin` validation**. 
 | `NOTEBOOKLM_PROFILE` | enum | _(from `settings.json`, default `full`)_ | `minimal`, `standard`, or `full`. An unrecognised value is ignored and the persisted profile applies. |
 | `NOTEBOOKLM_DISABLED_TOOLS` | csv | _(unset)_ | Comma-separated tool names to suppress regardless of profile. **Merged with** the persisted list, not substituted for it. |
 
-Filtering applies to `tools/call` as well as `tools/list`: a tool outside the active profile, or on the disabled list, returns a JSON-RPC `MethodNotFound` error naming the profile. It used to trim only the listing, leaving every hidden tool callable by name.
+Filtering applies to `tools/call` as well as `tools/list`: a tool outside the active profile, or on the disabled list, returns a JSON-RPC `InvalidParams` error naming the profile. It used to trim only the listing, leaving every hidden tool callable by name.
 
 An unknown profile in `settings.json` (a typo like `standrd`) is reported with a warning and replaced by `full` at load, rather than crashing the first `tools/list`. `setup_auth` is present in every profile by design — without it an unauthenticated user has no way to authenticate.
 
@@ -144,7 +148,7 @@ Both `--flag value` and `--flag=value` forms are accepted for `--transport`, `--
 
 | Flag | Equivalent env | Purpose |
 |---|---|---|
-| `--transport <stdio\|http>` | `NOTEBOOKLM_TRANSPORT` | Pick transport. Any other value is ignored. |
+| `--transport <stdio\|http>` | `NOTEBOOKLM_TRANSPORT` | Pick transport. Any other value is an error. |
 | `--port <number>` | `NOTEBOOKLM_PORT` | HTTP port. Default `3000`. |
 | `--host <addr>` | `NOTEBOOKLM_HOST` | HTTP bind address. Default `127.0.0.1`. |
 | `--account <slug>` / `-a <slug>` | `NOTEBOOKLM_ACCOUNT` | Multi-account profile. The flag takes precedence over the env var. |
@@ -196,20 +200,20 @@ The env vars are applied **after** the flags, so `NOTEBOOKLM_TRANSPORT` / `NOTEB
 
 | Tool | `show_browser` | `browser_options` | Default |
 |---|---|---|---|
-| `ask_question` | yes | yes | headless |
+| `ask_question` | yes | yes | as running, else headless |
 | `setup_auth` | yes | yes | **visible** — the user must be able to interact with the login window |
 | `re_auth` | yes | yes | **visible** |
-| `add_source` | yes | no | headless |
-| `generate_audio` | yes | no | headless |
-| `get_audio_status` | yes | no | headless |
-| `download_audio` | yes | no | headless |
-| `generate_studio_output` | yes | no | headless |
-| `get_studio_output_status` | yes | no | headless |
-| `download_studio_output` | yes | no | headless |
-| `get_studio_output_content` | yes | no | headless |
+| `add_source` | yes | no | as running, else headless |
+| `generate_audio` | yes | no | as running, else headless |
+| `get_audio_status` | yes | no | as running, else headless |
+| `download_audio` | yes | no | as running, else headless |
+| `generate_studio_output` | yes | no | as running, else headless |
+| `get_studio_output_status` | yes | no | as running, else headless |
+| `download_studio_output` | yes | no | as running, else headless |
+| `get_studio_output_content` | yes | no | as running, else headless |
 
 `discover_notebooks` drives the browser too but takes **no parameters at all**, so there is no way to make it visible per call — start the server with `HEADLESS=false` if you need to watch it.
 
 When both `show_browser` and `browser_options` are present on a call that accepts both, `browser_options` wins (`options.show`, then `options.headless`, are applied after the legacy shorthand).
 
-These options are per-call **hints**, not guarantees. They are applied by temporarily overriding a process-global config, so two overlapping calls with conflicting options share one setting while both are in flight (last writer wins for the overlap). The config always converges back to its baseline once the last override finishes.
+Each call's options apply to that call only, also when calls overlap. Switching between a visible and a hidden browser restarts it, so such a call fails with `BUSY` while others are running.

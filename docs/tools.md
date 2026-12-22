@@ -2,13 +2,38 @@
 
 This is a fork of notebooklm-mcp. It registers **25 tools** total: the 20 tools from upstream v2.0.0, plus 5 added by this fork — the 4 generic Studio-output tools and `discover_notebooks`. Each entry below has parameter schema, an example invocation (MCP `tools/call` arguments shape), and the expected return shape. New-in-this-fork tools are flagged.
 
-The server returns each tool result wrapped as `{ "success": true, "data": <object> }` (or `{ "success": false, "error": <string> }`). Every return shape below shows the full envelope, because several tools nest their payload one level further under `data.result` and that is easy to get wrong.
+The server returns each tool result wrapped as `{ "success": true, "data": <object> }` (or the error shape below). Every return shape below shows the full envelope, because several tools nest their payload one level further under `data.result` and that is easy to get wrong.
 
-Two conventions worth knowing before reading the individual entries:
+**Errors.** Every failed call has the MCP flag `isError: true` and this shape:
 
-- **`data.session_id`.** Every browser-touching tool other than `ask_question` returns the id of the session that did the work alongside its `result` — `add_source`, `generate_audio`, `get_audio_status`, `download_audio`, `generate_studio_output`, `get_studio_output_status`, `download_studio_output`, `get_studio_output_content`. These tools create a session when you do not pass one, so without this the session was invisible to the caller and leaked until the idle timeout. Pass it to `close_session` when you are done, or back in as `session_id` to keep working on the same page.
-- **Argument validation.** Tool-call arguments are validated against each tool's declared `inputSchema` before dispatch. A missing required argument, a wrong type, or a value outside an `enum` comes back as `{ "success": false, "error": "Invalid arguments for \`<tool>\`: …" }` instead of an internal stack trace. Unknown extra properties are tolerated, so a newer client sending a field this build does not know about is not rejected.
-- **Profile filtering applies to calls, not just listings.** A tool hidden by the active profile or by `disabled-tools` can no longer be invoked by name. `tools/call` for a hidden tool returns a JSON-RPC `MethodNotFound` error naming the active profile — previously the filter only trimmed `tools/list`, so every "disabled" tool stayed fully callable and the setting was cosmetic. An unknown tool name is likewise a protocol-level error rather than a success-shaped failure payload.
+```jsonc
+{
+  "success": false,
+  "error": "…",              // what went wrong
+  "code": "ANSWER_PENDING",  // stable, for branching
+  "retryable": true,         // whether the same call can succeed later
+  "next_step": "…",          // what to do about it, where known
+  "data": { }                // details, where available
+}
+```
+
+| Code | Meaning |
+|---|---|
+| `AUTH_REQUIRED` / `AUTH_FAILED` | Not signed in / a sign-in did not complete |
+| `RATE_LIMITED` | NotebookLM's usage limit is reached |
+| `ANSWER_PENDING` | The answer is not finished; ask the same question again in the same session to collect it |
+| `BUSY` | Another call is using what this one needs |
+| `INVALID_ARGUMENT` | An argument is missing, of the wrong type, or not usable |
+| `NOTEBOOK_NOT_FOUND` / `NOTEBOOK_UNAVAILABLE` | Not in the library / cannot be opened |
+| `SESSION_NOT_FOUND` / `SESSION_CLOSED` | No such session / closed while in use |
+| `NOT_CONFIRMED` / `CANCELLED` | The user declined / the client cancelled |
+| `NOT_IMPLEMENTED` / `OPERATION_FAILED` / `INTERNAL` | Not supported / NotebookLM did not do it / a bug in this server |
+
+Conventions worth knowing before reading the individual entries:
+
+- **`data.session_id`.** Every browser-touching tool other than `ask_question` returns the id of the session that did the work alongside its `result` — `add_source`, `generate_audio`, `get_audio_status`, `download_audio`, `generate_studio_output`, `get_studio_output_status`, `download_studio_output`, `get_studio_output_content`. Without a `session_id` they use an idle session already open on that notebook, or open one.
+- **Argument validation.** Tool-call arguments are validated against each tool's declared `inputSchema` before dispatch. A missing required argument, a wrong type, or a value outside an `enum` comes back with code `INVALID_ARGUMENT`. Unknown extra properties are tolerated, so a newer client sending a field this build does not know about is not rejected.
+- **Profile filtering applies to calls, not just listings.** A tool hidden by the active profile or by `disabled-tools` can no longer be invoked by name. `tools/call` for a hidden tool returns a JSON-RPC `InvalidParams` error naming the active profile — previously the filter only trimmed `tools/list`, so every "disabled" tool stayed fully callable and the setting was cosmetic. An unknown tool name is likewise a protocol-level error rather than a success-shaped failure payload.
 
 ---
 
@@ -27,6 +52,7 @@ Ask a question against a notebook. Reuses an existing browser session when `sess
 | `notebook_id` | string | no | Library notebook ID. Falls back to the active notebook. |
 | `notebook_url` | string | no | Ad-hoc NotebookLM URL. Overrides `notebook_id`. |
 | `source_format` | `none` \| `inline` \| `footnotes` \| `json` | no | Citation rendering. Default `none`. |
+| `timeout_ms` | number | no | How long to wait for the answer. Default `600000`, at most `1800000`. |
 | `show_browser` | bool | no | Shorthand for `browser_options.show`. |
 | `browser_options` | object | no | Per-call browser overrides — see [`docs/configuration.md`](./configuration.md#per-call-browser-options). |
 
@@ -301,7 +327,7 @@ Run `generate_audio` first if no Audio Overview exists yet.
 
 Generic trigger for any of the 9 `StudioOutputType` values. **Async by default**, same status semantics as `generate_audio`. **8 of 9 values are backed by live-verified strategies**: `audio`, `video`, `infographic`, `slides` (file-kind, use `download_studio_output`) and `mindmap`, `datatable`, `quiz`, `flashcards` (structured-kind, use `get_studio_output_content`). Only `report` returns an error: `Studio output type "report" is not yet implemented by this server (Phase 2).`
 
-KNOWN LIMITATION: mid-generation status reporting is only partly reliable. The server records the generations **it** starts, so a repeat call on the same session returns `in_progress` rather than starting a duplicate, and it also looks for an in-progress tile in the page. But that record is per-session (and expires after 30 minutes), so a generation started elsewhere — the NotebookLM web UI, another process, or a different session of this server — can still read as `not_started` until its tile appears. Poll rather than re-triggering, and keep reusing the `session_id` you got back.
+KNOWN LIMITATION: mid-generation status reporting is only partly reliable. The server records the generations **it** starts, per notebook, for 30 minutes, so a repeat call from any session returns `in_progress` rather than starting a duplicate, and it also looks for an in-progress tile in the page. A generation started elsewhere — the NotebookLM web UI, another process, or before a restart — can still read as `not_started` until its tile appears. Poll rather than re-triggering.
 
 ### Parameters
 
@@ -533,7 +559,7 @@ No parameters. Returns the full library.
 { "success": true, "data": { "notebook": { /* one full NotebookEntry, as above */ } } }
 ```
 
-An unknown `id` returns `{ "success": false, "error": "Notebook not found: <id>" }`.
+An unknown `id` fails with `NOTEBOOK_NOT_FOUND`.
 
 ---
 
@@ -656,7 +682,9 @@ No parameters.
         "age_seconds": 412.1,
         "inactive_seconds": 12.4,
         "message_count": 3,
-        "notebook_url": "https://notebook.google.com/notebook/…"
+        "notebook_url": "https://notebook.google.com/notebook/…",
+        "busy": false,              // an operation is running or queued
+        "pending_question": "…"     // only when an answer has not been collected
       }
     ]
   }
@@ -676,17 +704,17 @@ No parameters.
 ```jsonc
 {
   "success": true,
-  "data": { "status": "success", "message": "Session a3f19c2b closed successfully", "session_id": "a3f19c2b" }
+  "data": { "status": "success", "message": "Session a3f19c2b closed", "session_id": "a3f19c2b" }
 }
 ```
 
-An unknown id returns `{ "success": false, "error": "Session <id> not found" }`.
+A question still running in the session fails with `SESSION_CLOSED`. An unknown id fails with `SESSION_NOT_FOUND`.
 
 ---
 
 ## reset_session
 
-Clears chat history while keeping the same `session_id`.
+Reloads the session's notebook tab under the same `session_id`, and drops a pending question.
 
 | Name | Type | Required |
 |---|---|---|
@@ -709,7 +737,8 @@ No parameters.
   "success": true,
   "data": {
     "status": "ok",
-    "authenticated": true,
+    "version": "3.0.0",
+    "authenticated": true,         // a saved login that has neither expired nor been refused
     "notebook_url": "https://notebook.google.com/notebook/…",  // or "not configured"
     "active_notebook_id": "n8n-documentation",                  // or null
     "active_notebook_name": "n8n Documentation",                // or null
@@ -726,9 +755,9 @@ No parameters.
 }
 ```
 
-`data` is **flat** — there is no nested `config` object, and no `version` field. This shape is declared as the tool's `outputSchema`, so a successful call also returns it as `structuredContent`. `answer_timeout_ms` is not reported here; it is an env-only setting (`ANSWER_TIMEOUT_MS`).
+`data` is **flat** — there is no nested `config` object. This shape is declared as the tool's `outputSchema`, so a successful call also returns it as `structuredContent`. The check is offline: it does not contact Google.
 
-When `authenticated=false` the response also carries a `troubleshooting_tip` pointing at `setup_auth` / `cleanup_data`.
+When `authenticated=false` the response also carries a `troubleshooting_tip`.
 
 ---
 
@@ -743,7 +772,7 @@ Opens a visible Chrome for first-time Google login.
 
 **This call BLOCKS until the login completes**, for up to 10 minutes — it does not return as soon as the browser opens. Tell the user to finish signing in in the window that appeared, and expect the tool call to stay outstanding until they do.
 
-It is annotated `destructiveHint: true`, and that is not decorative: before starting, it **closes every live browser session**, and `performSetup` deletes and relaunches the stored Chrome profile. Work in flight is ended.
+If the current login still works, it returns at once and changes nothing. Otherwise the login happens in a separate Chrome profile, and only when it has succeeded are live sessions closed and the old login replaced; a cancelled or failed attempt leaves everything as it was. While other calls are running it fails with `BUSY`. It is annotated `destructiveHint: true` because it does replace the stored login.
 
 ### Return shape
 
@@ -752,20 +781,20 @@ It is annotated `destructiveHint: true`, and that is not decorative: before star
   "success": true,
   "data": {
     "status": "authenticated",
-    "message": "Successfully authenticated and saved browser state",
+    "message": "Signed in. Earlier sessions were closed.",
     "authenticated": true,
     "duration_seconds": 47.2
   }
 }
 ```
 
-A cancelled or failed login returns `{ "success": false, "error": "Authentication failed or was cancelled" }`. Verify with `get_health` afterwards.
+A cancelled or failed login fails with `AUTH_FAILED` and the reason.
 
 ---
 
 ## re_auth
 
-Closes all sessions, deletes saved cookies + Chrome profile, opens a fresh login window. Also blocking, also `destructiveHint: true`.
+Like `setup_auth`, but always asks for a login: to switch accounts, or when the login misbehaves. The current login stays in place until the new one has succeeded.
 
 | Name | Type | Required | Notes |
 |---|---|---|---|
@@ -774,13 +803,13 @@ Closes all sessions, deletes saved cookies + Chrome profile, opens a fresh login
 
 ### Return shape
 
-Same shape as `setup_auth`, with `message` noting that previous sessions were closed.
+Same shape as `setup_auth`.
 
 ---
 
 ## cleanup_data
 
-Categorised preview + delete of every NotebookLM MCP file the server can find on the system. Designed for fresh-start workflows.
+Categorised preview + delete of every NotebookLM MCP file the server can find on the system. Designed for fresh-start workflows. It closes the server's own browser first, and fails with `BUSY` while other calls are running.
 
 | Name | Type | Required | Notes |
 |---|---|---|---|
@@ -795,8 +824,7 @@ Categorised preview + delete of every NotebookLM MCP file the server can find on
 Workflow:
 
 1. `cleanup_data({ confirm: false, preserve_library: true })` — see what will be deleted. (With an elicitation-capable client, accepting the confirmation prompt here deletes immediately instead of just previewing.)
-2. Close all Chrome instances.
-3. `cleanup_data({ confirm: true, preserve_library: true })` — execute.
+2. `cleanup_data({ confirm: true, preserve_library: true })` — execute.
 
 ### What it will and will not touch
 

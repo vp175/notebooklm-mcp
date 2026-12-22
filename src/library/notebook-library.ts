@@ -184,6 +184,8 @@ export class NotebookLibrary {
   private libraryPath: string;
   private lockPath: string;
   private library: Library;
+  /** Identifies the file content `library` was read from; see {@link current}. */
+  private loadedVersion: string | null = null;
   private changeListeners: Array<() => void> = [];
   /**
    * Set when library.json could not be read AND could not be moved aside.
@@ -225,6 +227,7 @@ export class NotebookLibrary {
     this.libraryPath = path.join(CONFIG.dataDir, "library.json");
     this.lockPath = path.join(CONFIG.dataDir, "library.lock");
     this.library = this.bootstrapLibrary();
+    this.loadedVersion = this.fileVersion();
 
     log.info("📚 NotebookLibrary initialized");
     log.info(`  Library path: ${this.libraryPath}`);
@@ -279,6 +282,36 @@ export class NotebookLibrary {
   }
 
   /**
+   * The library as it is on disk now. Several servers can share one data
+   * directory (one per MCP client), so a notebook added through another one
+   * must show up here too. Rereads only when the file has changed.
+   */
+  private current(): Library {
+    const version = this.fileVersion();
+    if (version !== this.loadedVersion) {
+      const known = this.loadedVersion !== null;
+      this.loadedVersion = version;
+      if (version === null) {
+        // Deleted, e.g. by cleanup_data. Do not bring its content back.
+        this.library = this.createDefaultLibrary();
+      } else {
+        this.library = this.readLibraryFromDisk() ?? this.library;
+      }
+      if (known) this.notifyChanged();
+    }
+    return this.library;
+  }
+
+  private fileVersion(): string | null {
+    try {
+      const { mtimeMs, size, ino } = fs.statSync(this.libraryPath);
+      return `${mtimeMs}:${size}:${ino}`;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * Read + validate library.json.
    * Returns null when there is nothing usable on disk. A file that exists but
    * cannot be read or parsed is moved aside first (never silently discarded —
@@ -326,6 +359,8 @@ export class NotebookLibrary {
     try {
       renameWithRetry(this.libraryPath, target);
       this.saveBlockedReason = null;
+      // The file is gone because WE moved it: keep the notebooks in memory.
+      this.loadedVersion = null;
       log.error(
         `  🚑 Damaged library moved to ${target} — continuing with an EMPTY library. ` +
           `Your notebooks are still in that file; recover them before re-registering.`
@@ -432,6 +467,7 @@ export class NotebookLibrary {
     try {
       this.writeLibraryAtomic(library);
       this.library = library;
+      this.loadedVersion = this.fileVersion();
       log.success(`  💾 Library saved (${library.notebooks.length} notebooks)`);
       this.notifyChanged();
     } catch (error) {
@@ -534,7 +570,7 @@ export class NotebookLibrary {
    */
   private mutate<T>(apply: (library: Library) => { value: T; changed?: boolean }): T {
     return this.withLock(() => {
-      const base = this.readLibraryFromDisk() ?? this.library;
+      const base = this.readLibraryFromDisk() ?? this.current();
       const fresh: Library = { ...base, notebooks: [...base.notebooks] };
 
       const { value, changed = true } = apply(fresh);
@@ -609,24 +645,22 @@ export class NotebookLibrary {
    * List all notebooks in library
    */
   listNotebooks(): NotebookEntry[] {
-    return this.library.notebooks;
+    return this.current().notebooks;
   }
 
   /**
    * Get a specific notebook by ID
    */
   getNotebook(id: string): NotebookEntry | null {
-    return this.library.notebooks.find((n) => n.id === id) || null;
+    return this.current().notebooks.find((n) => n.id === id) || null;
   }
 
   /**
    * Get the currently active notebook
    */
   getActiveNotebook(): NotebookEntry | null {
-    if (!this.library.active_notebook_id) {
-      return null;
-    }
-    return this.getNotebook(this.library.active_notebook_id);
+    const id = this.current().active_notebook_id;
+    return id ? this.getNotebook(id) : null;
   }
 
   /**
@@ -773,19 +807,19 @@ export class NotebookLibrary {
    * Get library statistics
    */
   getStats(): LibraryStats {
-    const totalQueries = this.library.notebooks.reduce((sum, n) => sum + (n.use_count ?? 0), 0);
+    const totalQueries = this.current().notebooks.reduce((sum, n) => sum + (n.use_count ?? 0), 0);
 
-    const mostUsed = this.library.notebooks.reduce(
+    const mostUsed = this.current().notebooks.reduce(
       (max, n) => ((n.use_count ?? 0) > (max?.use_count ?? 0) ? n : max),
       null as NotebookEntry | null
     );
 
     return {
-      total_notebooks: this.library.notebooks.length,
-      active_notebook: this.library.active_notebook_id,
+      total_notebooks: this.current().notebooks.length,
+      active_notebook: this.current().active_notebook_id,
       most_used_notebook: mostUsed?.id || null,
       total_queries: totalQueries,
-      last_modified: this.library.last_modified,
+      last_modified: this.current().last_modified,
     };
   }
 
@@ -877,7 +911,7 @@ export class NotebookLibrary {
     const matchesAny = (values: unknown): boolean =>
       Array.isArray(values) && values.some((v) => matches(v));
 
-    return this.library.notebooks.filter(
+    return this.current().notebooks.filter(
       (n) => matches(n.name) || matches(n.description) || matchesAny(n.topics) || matchesAny(n.tags)
     );
   }

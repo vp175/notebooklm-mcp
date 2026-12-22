@@ -28,7 +28,8 @@
 import type { Page, Locator, Frame } from "patchright";
 import path from "path";
 import fs from "fs/promises";
-import { safeSleep, isRecoverable } from "../browser/watchdog.js";
+import { extractNotebookId } from "../library/notebook-library.js";
+import { safeSleep, isRecoverable, withPageTimeout } from "../browser/watchdog.js";
 import { log } from "../utils/logger.js";
 import { joinAlt, Selectors } from "./selectors.js";
 
@@ -47,6 +48,8 @@ export interface StudioGenerateOptions {
   waitForCompletion?: boolean;
   /** How long to wait when `waitForCompletion=true`. Default 10 min. */
   timeoutMs?: number;
+  /** Stops a `waitForCompletion` wait. The generation itself keeps running. */
+  signal?: AbortSignal;
 }
 
 /** Result of a generate or status call, for any Studio output type. */
@@ -660,15 +663,8 @@ async function readyOnColdPage(page: Page, strategy: StudioOutputStrategy): Prom
  * In-flight generation tracking
  * ------------------------------------------------------------------ */
 
-interface InFlightRecord {
-  startedAt: number;
-  /** Notebook URL at trigger time — a session's page can navigate. */
-  notebookUrl: string;
-}
-
 /**
- * Generations THIS process triggered, per page. Keyed weakly so a closed
- * session's record is collected with its page.
+ * Generations THIS process triggered: notebook + output type → start time.
  *
  * WHY this exists: the DOM-based in-progress check below is not reliable
  * (see `domSuggestsInProgress`), which made the in-progress guard in
@@ -676,48 +672,37 @@ interface InFlightRecord {
  * `generate_studio_output` call for a type already generating re-opened its
  * dialog and clicked Generate again, starting a genuine duplicate
  * generation. This record makes that specific, observed failure impossible.
- * Its limits, stated plainly: it only knows about generations started by
- * this server process on this page, so a generation started in the web UI,
- * in another process, or before a restart is invisible to it.
+ *
+ * Keyed by NOTEBOOK, not by page: a generation belongs to the notebook, and
+ * status is routinely polled from another tab than the one that started it.
+ * Its limit, stated plainly: a generation started in the web UI, in another
+ * process, or before a restart is invisible to it.
  */
-const IN_FLIGHT = new WeakMap<Page, Map<StudioOutputType, InFlightRecord>>();
+const IN_FLIGHT = new Map<string, number>();
 /** After this long with no ready tile, stop claiming a generation is in flight. */
 const IN_FLIGHT_TTL_MS = 30 * 60_000;
 
-function currentUrl(page: Page): string {
-  try {
-    return page.url();
-  } catch {
-    return "";
-  }
+function inFlightKey(page: Page, type: StudioOutputType): string {
+  const url = page.url();
+  return `${extractNotebookId(url) ?? url}/${type}`;
 }
 
 function noteTriggered(page: Page, type: StudioOutputType): void {
-  let perType = IN_FLIGHT.get(page);
-  if (!perType) {
-    perType = new Map();
-    IN_FLIGHT.set(page, perType);
-  }
-  perType.set(type, { startedAt: Date.now(), notebookUrl: currentUrl(page) });
+  IN_FLIGHT.set(inFlightKey(page, type), Date.now());
 }
 
 function clearInFlight(page: Page, type: StudioOutputType): void {
-  IN_FLIGHT.get(page)?.delete(type);
+  IN_FLIGHT.delete(inFlightKey(page, type));
 }
 
-/** Elapsed ms since this process triggered `type` on this page, else null. */
+/** Elapsed ms since this process triggered `type` on this notebook, else null. */
 function inFlightAgeMs(page: Page, type: StudioOutputType): number | null {
-  const rec = IN_FLIGHT.get(page)?.get(type);
-  if (!rec) return null;
-  const age = Date.now() - rec.startedAt;
-  if (age > IN_FLIGHT_TTL_MS) {
-    clearInFlight(page, type);
-    return null;
-  }
-  // The page may have been pointed at a different notebook since; a
-  // generation running in notebook A says nothing about notebook B.
-  if (rec.notebookUrl && rec.notebookUrl !== currentUrl(page)) return null;
-  return age;
+  const startedAt = IN_FLIGHT.get(inFlightKey(page, type));
+  if (startedAt === undefined) return null;
+  const age = Date.now() - startedAt;
+  if (age <= IN_FLIGHT_TTL_MS) return age;
+  clearInFlight(page, type);
+  return null;
 }
 
 /**
@@ -847,7 +832,10 @@ export async function generateStudioOutput(
     if (progress.inProgress) {
       log.info(`  ⏳ Studio output "${type}" generation already running (${progress.reason})`);
       if (waitForCompletion) {
-        return withWarnings(await waitUntilReady(page, strategy, type, timeoutMs), warnings);
+        return withWarnings(
+          await waitUntilReady(page, strategy, type, timeoutMs, options.signal),
+          warnings
+        );
       }
       return withWarnings(
         {
@@ -876,8 +864,12 @@ export async function generateStudioOutput(
         warnings
       );
     }
-    return withWarnings(await waitUntilReady(page, strategy, type, timeoutMs), warnings);
+    return withWarnings(
+      await waitUntilReady(page, strategy, type, timeoutMs, options.signal),
+      warnings
+    );
   } catch (err) {
+    options.signal?.throwIfAborted();
     if (isRecoverable(err)) throw err;
     log.warning(`  ⚠️  Studio output "${type}" generation failed: ${err}`);
     return withWarnings(
@@ -891,12 +883,25 @@ async function waitUntilReady(
   page: Page,
   strategy: StudioOutputStrategy,
   type: StudioOutputType,
-  timeoutMs: number
+  timeoutMs: number,
+  signal?: AbortSignal
 ): Promise<StudioGenerationResult> {
-  const tile = page.locator(joinAlt(strategy.readySelectors)).first();
-  await tile.waitFor({ state: "visible", timeout: clampTimeoutMs(timeoutMs) });
-  clearInFlight(page, type);
-  return { status: "ready" };
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < timeoutMs) {
+    signal?.throwIfAborted();
+    if (await isReady(page, strategy, 5_000)) {
+      clearInFlight(page, type);
+      return { status: "ready" };
+    }
+    // `isReady` reads a dead page as "not ready"; do not wait on one.
+    await withPageTimeout(page.evaluate(() => true));
+  }
+  return {
+    status: "in_progress",
+    message:
+      `"${type}" is still generating after ${Math.round(timeoutMs / 1000)}s. ` +
+      `It keeps running — poll get_studio_output_status.`,
+  };
 }
 
 export async function getStudioOutputStatus(

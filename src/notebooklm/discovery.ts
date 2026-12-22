@@ -14,7 +14,9 @@
  * fresh live check, not a speculative patch.
  */
 
-import type { BrowserContext } from "patchright";
+import type { BrowserContext, Page } from "patchright";
+import { isGoogleLoginUrl } from "../config.js";
+import { sleep } from "../utils/async.js";
 import { log } from "../utils/logger.js";
 import { extractNotebookId } from "../library/notebook-library.js";
 
@@ -39,37 +41,38 @@ const DASHBOARD_URL = "https://notebook.google.com/";
 const NOTEBOOK_TILE_SELECTOR = "a.project-table-title";
 
 /**
- * Navigate a fresh tab in the given (already-authenticated) shared context
- * to the dashboard and extract every notebook tile. Opens and closes its
- * own page — does not disturb any existing per-notebook session.
+ * Open the dashboard in a spare tab of the shared browser and read every
+ * notebook tile. `signIn` is called when Google asks for a login instead.
  */
-export async function discoverNotebooks(context: BrowserContext): Promise<DiscoveryResult> {
+export async function discoverNotebooks(
+  context: BrowserContext,
+  signIn: (page: Page) => Promise<void>
+): Promise<DiscoveryResult> {
   const page = await context.newPage();
   try {
-    log.info(`🔍 [discover_notebooks] Loading dashboard: ${DASHBOARD_URL}`);
-    await page.goto(DASHBOARD_URL, { waitUntil: "networkidle", timeout: 30000 });
+    await page.goto(DASHBOARD_URL, { waitUntil: "domcontentloaded", timeout: 30_000 });
+    let count = await settledTileCount(page);
+    if (isGoogleLoginUrl(page.url())) {
+      await signIn(page);
+      await page.goto(DASHBOARD_URL, { waitUntil: "domcontentloaded", timeout: 30_000 });
+      count = await settledTileCount(page);
+    }
 
-    // Angular Material grid renders after the initial navigation settles.
-    const found = await page
-      .waitForSelector(NOTEBOOK_TILE_SELECTOR, { timeout: 15000 })
-      .then(() => true)
-      .catch(() => false);
-
-    if (!found) {
+    if (count === 0) {
       const note =
         `No notebook tiles found (selector: ${NOTEBOOK_TILE_SELECTOR}). Either the account ` +
         `genuinely has 0 notebooks, or the dashboard layout has changed since this selector ` +
         `was last verified (2026-08-23) — worth a manual check if you expected notebooks here.`;
-      log.warning(`  ⚠️  ${note}`);
+      log.warning(`⚠️  ${note}`);
       return { notebooks: [], note };
     }
 
-    const tiles = await page.evaluate((selector: string) => {
-      return Array.from(document.querySelectorAll(selector)).map((el) => ({
+    const tiles = await page.locator(NOTEBOOK_TILE_SELECTOR).evaluateAll((els) =>
+      els.map((el) => ({
         href: (el as HTMLAnchorElement).href,
         text: (el as HTMLElement).innerText || "",
-      }));
-    }, NOTEBOOK_TILE_SELECTOR);
+      }))
+    );
 
     const notebooks: DiscoveredNotebook[] = [];
     for (const tile of tiles) {
@@ -86,14 +89,25 @@ export async function discoverNotebooks(context: BrowserContext): Promise<Discov
 
       notebooks.push({ id, url: tile.href, title });
     }
-
-    log.success(`✅ [discover_notebooks] Found ${notebooks.length} notebook(s) on the dashboard`);
     return { notebooks };
   } finally {
-    try {
-      await page.close();
-    } catch (error) {
-      log.warning(`  ⚠️  Error closing discovery page: ${error}`);
-    }
+    await page.close().catch(() => undefined);
   }
+}
+
+/** Wait for tiles to appear and stop increasing; stops early on a login page. */
+async function settledTileCount(page: Page): Promise<number> {
+  const deadline = Date.now() + 30_000;
+  let count = 0;
+  let stableSince = Date.now();
+  while (Date.now() < deadline && !isGoogleLoginUrl(page.url())) {
+    const current = await page.locator(NOTEBOOK_TILE_SELECTOR).count();
+    if (current !== count) {
+      count = current;
+      stableSince = Date.now();
+    }
+    if (count > 0 && Date.now() - stableSince > 1_500) break;
+    await sleep(250);
+  }
+  return count;
 }
